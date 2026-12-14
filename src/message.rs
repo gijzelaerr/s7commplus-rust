@@ -149,6 +149,8 @@ pub enum Assembled {
     Complete {
         version: u8,
         data: Vec<u8>,
+        /// The length of each fragment's data in `data`, in order.
+        fragments: Vec<usize>,
         consumed: usize,
     },
 }
@@ -162,6 +164,7 @@ pub const MAX_FRAGMENTS: usize = 4096;
 pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
     let mut offset = 0;
     let mut data = Vec::new();
+    let mut fragments = Vec::new();
     let mut version = None;
     for _ in 0..MAX_FRAGMENTS {
         if stream.len() < offset + 4 {
@@ -201,10 +204,12 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
             return Ok(Assembled::Incomplete);
         }
         data.extend_from_slice(&stream[offset + 4..end]);
+        fragments.push(length);
         if stream[end..end + 4] == [PROTOCOL_ID, v, 0, 0] {
             return Ok(Assembled::Complete {
                 version: v,
                 data,
+                fragments,
                 consumed: end + 4,
             });
         }
@@ -716,6 +721,7 @@ mod tests {
             Ok(Assembled::Complete {
                 version: 1,
                 data: alloc::vec![0xaa, 0xbb, 0xcc],
+                fragments: alloc::vec![2, 1],
                 consumed: 15
             })
         );

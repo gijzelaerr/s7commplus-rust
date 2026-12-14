@@ -14,11 +14,17 @@ reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lis
 data blocks and reads type information. Data subscriptions route notifications to
 bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
 notifications (with texts and associated values) and `read_alarms` follow
-s7commplus. It is tested against the s7commplus emulator only, not yet on a real
-PLC; the emulator serves data subscriptions but not alarms, whose requests are
-pinned byte for byte to what s7commplus sends. The V1 SessionKey cryptography for key families 00 and 01
-(`session_key`) matches s7commplus's known answers but is not wired into the client
-yet. Missing: the SessionKey handshake itself, family 03 (PLCSIM), the async client.
+s7commplus. Without TLS it runs the V1 SessionKey handshake that S7-1200 and S7-1500
+controllers of key families 01 and 00 ask for: the SecurityKey blob in the session
+setup, V3 frames sealed with HMAC-SHA256 under the session key (with the fragment
+chains real firmware uses), the S7-1500 session activation and the V1 password
+legitimation; its cryptography matches s7commplus's known answers and its requests
+s7commplus's bytes. It is tested against the s7commplus emulator only, not yet on a
+real PLC; the emulator serves data subscriptions but not alarms, whose requests are
+pinned byte for byte to what s7commplus sends. Missing: SessionKey renewal for
+sessions longer than the PLC's key lifetime, family 03 (PLCSIM), probing the bundled
+keys of a PLC that names only its key family (pass `session_key_fingerprint`
+instead), the async client.
 The TLS stack is rustls: it offers only TLS 1.3/1.2 AEAD suites with X25519 and always
 sends Extended Master Secret, which no real PLC has been checked against yet.
 

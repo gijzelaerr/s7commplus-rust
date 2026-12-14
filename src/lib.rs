@@ -15,6 +15,8 @@ pub mod crypto;
 pub mod cursor;
 #[cfg(feature = "std")]
 pub mod error;
+#[cfg(feature = "std")]
+pub mod keyed;
 pub mod legitimation;
 pub mod message;
 pub mod notification;

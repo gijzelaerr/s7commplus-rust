@@ -159,3 +159,41 @@ fn random_draws_build_a_blob() {
         session_key::build_blob(family, &public_key, &[7u8; 20], &BlobDraws::random()).unwrap();
     assert_eq!(blob.len(), session_key::BLOB_LENGTH);
 }
+
+#[test]
+fn wire_payloads_match_python() {
+    use s7commplus::keyed;
+    for case in cases(&vectors(), "wire") {
+        let (family, public_key) = family_of(case["fingerprint"].as_str().unwrap());
+        let session_id = case["session_id"].as_u64().unwrap() as u32;
+        let security_key = keyed::security_key_struct(
+            family,
+            &public_key,
+            &hex(&case["session_key"]),
+            &hex(&case["blob"]),
+        );
+        assert_eq!(
+            to_hex(&security_key),
+            case["security_key"].as_str().unwrap()
+        );
+        let setup = keyed::setup_session_payload(
+            session_id,
+            &hex(&case["server_session_version"]),
+            &security_key,
+        );
+        assert_eq!(to_hex(&setup), case["setup_payload"].as_str().unwrap());
+        assert_eq!(
+            to_hex(&keyed::activation_payload(session_id, 3)),
+            case["activation_payload"].as_str().unwrap()
+        );
+        assert_eq!(
+            to_hex(&keyed::challenge_read_payload(family, session_id, 4)),
+            case["challenge_read_payload"].as_str().unwrap()
+        );
+        let answer: Vec<u8> = (0..=247u8).collect();
+        assert_eq!(
+            to_hex(&keyed::legitimation_payload(session_id, &answer)),
+            case["legitimation_payload"].as_str().unwrap()
+        );
+    }
+}

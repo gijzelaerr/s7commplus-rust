@@ -7,9 +7,11 @@
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
 use crate::pvalue::{datatype, PValue};
+use crate::session_key::{self, BlobDraws, KeyFamily, LegitimationDraws};
 use crate::subscription::{
     self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
     SubscriptionSettings,
@@ -40,6 +42,14 @@ pub struct ConnectOptions {
     pub password: Option<String>,
     /// The user name of a UMAC login (new legitimation only).
     pub username: Option<String>,
+    /// The public key to use for a V1 SessionKey handshake (`FF:HHHHHHHHHHHHHHHH`) when
+    /// the PLC names only its key family, or none (an S7-1500 on FW V1.8). A key id the
+    /// PLC names in full wins over this.
+    pub session_key_fingerprint: Option<String>,
+    /// For tests against an emulator that holds a fixed session key: use this key2 in
+    /// the SessionKey blob instead of a random one. Never set it with a real PLC.
+    #[doc(hidden)]
+    pub test_key2: Option<[u8; 24]>,
     /// The called TSAP: `SIMATIC-ROOT-HMI` (default), `SIMATIC-ROOT-ES` or similar.
     pub remote_tsap: Vec<u8>,
     /// Most items one multi-item read or write request carries (0: no limit).
@@ -58,6 +68,8 @@ impl Default for ConnectOptions {
             tls: None,
             password: None,
             username: None,
+            session_key_fingerprint: None,
+            test_key2: None,
             remote_tsap: REMOTE_TSAP.to_vec(),
             max_items_per_request: 50,
             max_request_bytes: 900,
@@ -107,6 +119,12 @@ pub struct Client {
     server_session_version: Option<Vec<u8>>,
     protection_level: Option<u32>,
     oms_secret: Option<[u8; 32]>,
+    /// The session key of a V1 SessionKey session: every frame is then a sealed V3 frame.
+    session_key: Option<SessionKey>,
+    /// The CreateObject reply said the session is already legitimized.
+    pre_legitimized: bool,
+    /// The last reply payload as received, before a leading IntegrityId was taken off.
+    last_raw_payload: Vec<u8>,
     request_timeout: Duration,
     /// Notifications that arrived while a reply was awaited.
     notifications: VecDeque<Vec<u8>>,
@@ -166,6 +184,26 @@ const MAX_SYSTEM_EVENTS: usize = 16;
 const MAX_STALE_REPLIES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// A return value's service code: the signed low 16 bits for the OMS source (0), the
+/// signed low 32 bits otherwise.
+fn return_value_code(value: u64) -> i64 {
+    if (value >> 32) as u8 == 0 {
+        i64::from(value as u16 as i16)
+    } else {
+        i64::from(value as u32 as i32)
+    }
+}
+
+/// The bundled fingerprints of a key family given as two hex digits.
+fn family_fingerprints(family: &str) -> Vec<&'static str> {
+    let prefix = format!("{}:", family.to_ascii_uppercase());
+    session_key::keys::PUBLIC_KEYS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| name.starts_with(&prefix))
+        .collect()
+}
+
 fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -191,6 +229,9 @@ impl Client {
             server_session_version: None,
             protection_level: None,
             oms_secret: None,
+            session_key: None,
+            pre_legitimized: false,
+            last_raw_payload: Vec::new(),
             request_timeout: options.request_timeout,
             notifications: VecDeque::new(),
             subscriptions: Registry::default(),
@@ -278,13 +319,18 @@ impl Client {
                 Error::Protocol("the PLC sent no ServerSessionVersion".into())
             });
         };
-        if !use_tls && reply.challenge.is_some() {
-            return Err(Error::Protocol(
-                "the PLC asks for a V1 SessionKey handshake, which this client does not support yet; \
-                 use TLS if the PLC offers it"
-                    .into(),
-            ));
-        }
+        self.pre_legitimized =
+            reply.return_value != 0 && return_value_code(reply.return_value) == 17;
+        // A V1 PLC without TLS that sends a challenge wants the SessionKey handshake.
+        let pending_key = match (&reply.challenge, use_tls) {
+            (Some(challenge), false) => Some(self.prepare_session_key(
+                challenge,
+                reply.fingerprint.as_deref(),
+                options.session_key_fingerprint.as_deref(),
+                options.test_key2,
+            )?),
+            _ => None,
+        };
         self.server_session_version = Some(server_session_version.clone());
         self.iso.set_timeout(self.request_timeout)?;
 
@@ -296,19 +342,48 @@ impl Client {
             self.session_id,
             0x34,
         );
-        request.extend_from_slice(&message::setup_session_payload(
-            self.session_id,
-            &server_session_version,
-            self.qualifier_form(),
-        ));
+        match &pending_key {
+            Some((_, security_key)) => {
+                request.extend_from_slice(&keyed::setup_session_payload(
+                    self.session_id,
+                    &server_session_version,
+                    security_key,
+                ));
+            }
+            None => request.extend_from_slice(&message::setup_session_payload(
+                self.session_id,
+                &server_session_version,
+                self.qualifier_form(),
+            )),
+        }
         self.send_frame(&message::encode_frame(version::V2, &request))?;
         let (_, data) = self.receive_reply(function::SET_MULTI_VARIABLES, sequence)?;
         let rv = message::return_value(&data[10..])?;
         if rv != 0 {
             return Err(Error::ReturnValue {
-                what: "SessionSetup",
+                what: if pending_key.is_some() {
+                    "SessionSetup (the PLC refused the SecurityKey)"
+                } else {
+                    "SessionSetup"
+                },
                 value: rv,
             });
+        }
+        if let Some((key, _)) = pending_key {
+            self.session_key = Some(key);
+            self.with_integrity_id = true;
+            self.integrity_id_read = 0;
+            self.integrity_id_write = 0;
+            self.connected = true;
+            self.after_session_key(options.password.as_deref().unwrap_or(""))?;
+            // The first sealed reply proves the session key; a PLC that does not report a
+            // protection level is fine, a reply that does not open is not.
+            match self.read_protection_level() {
+                Ok(level) => self.protection_level = Some(level),
+                Err(e @ (Error::Integrity(_) | Error::Io(_) | Error::Timeout)) => return Err(e),
+                Err(_) => {}
+            }
+            return Ok(());
         }
 
         if self.protocol_version == version::V2 {
@@ -325,6 +400,175 @@ impl Client {
             self.authenticate(password, options.username.as_deref().unwrap_or(""))?;
         }
         Ok(())
+    }
+
+    /// Builds the SecurityKey for a V1 SessionKey handshake: the controller's public key
+    /// by the fingerprint it sent (or the configured one), the blob and the session key.
+    fn prepare_session_key(
+        &mut self,
+        challenge: &[u8],
+        advertised: Option<&str>,
+        configured: Option<&str>,
+        test_key2: Option<[u8; 24]>,
+    ) -> Result<(SessionKey, Vec<u8>)> {
+        let fingerprint = match (advertised, configured) {
+            (Some(advertised), _) if advertised.contains(':') => advertised.to_string(),
+            (Some(family), Some(configured)) => {
+                let wanted = u8::from_str_radix(family, 16).ok().and_then(KeyFamily::from_byte);
+                let given = session_key::parse_fingerprint(configured).map(|(f, _)| f);
+                if wanted.is_none() || wanted != given {
+                    return Err(Error::Argument(format!(
+                        "the SessionKey fingerprint {configured} does not belong to the PLC's key family {family}"
+                    )));
+                }
+                configured.to_string()
+            }
+            (None, Some(configured)) => configured.to_string(),
+            (Some(family), None) => {
+                return Err(Error::Argument(format!(
+                    "the PLC names only its key family {family}; pass one of its public keys as the SessionKey \
+                     fingerprint: {}",
+                    family_fingerprints(family).join(", ")
+                )))
+            }
+            (None, None) => {
+                return Err(Error::Argument(
+                    "the PLC asks for a V1 SessionKey handshake but names no public key; pass one as the \
+                     SessionKey fingerprint"
+                        .into(),
+                ))
+            }
+        };
+        let (family, _) = session_key::parse_fingerprint(&fingerprint).ok_or_else(|| {
+            Error::Protocol(format!("malformed public key fingerprint {fingerprint:?}"))
+        })?;
+        if family == KeyFamily::Plcsim {
+            return Err(Error::Protocol(
+                "SessionKey sessions with S7-PLCSIM (key family 03) are not supported yet".into(),
+            ));
+        }
+        let public_key = session_key::public_key(&fingerprint)
+            .ok_or_else(|| Error::Protocol(format!("no bundled public key for {fingerprint}")))?;
+        let (blob, key) = loop {
+            let mut draws = BlobDraws::random();
+            if let Some(key2) = test_key2 {
+                draws.key2 = key2;
+            }
+            match session_key::build_blob(family, &public_key, challenge, &draws) {
+                Ok(result) => break result,
+                Err(session_key::BlobError::Infinity) => continue,
+                Err(e) => {
+                    return Err(Error::Protocol(format!(
+                        "cannot build the SessionKey blob: {e:?}"
+                    )))
+                }
+            }
+        };
+        let security_key = keyed::security_key_struct(family, &public_key, &key, &blob);
+        Ok((
+            SessionKey {
+                key,
+                family,
+                public_key,
+                fingerprint,
+            },
+            security_key,
+        ))
+    }
+
+    /// What follows an accepted SecurityKey: the activation (S7-1500), the password
+    /// legitimation when a password is given, and the S7-1200's IntegrityId skip.
+    fn after_session_key(&mut self, password: &str) -> Result<()> {
+        let family = self
+            .session_key
+            .as_ref()
+            .map(|k| k.family)
+            .ok_or(Error::NotConnected)?;
+        if keyed::sends_activation(family) {
+            let sequence = self.sequence;
+            let payload = keyed::activation_payload(self.session_id, sequence);
+            match self.request(function::SET_VARIABLE, &payload, 3) {
+                // The emulator has no SetVariable; no PLC is known to need the activation.
+                Ok(_) | Err(Error::ReturnValue { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            if family == KeyFamily::S71500 {
+                // An S7-1500 expects the next write IntegrityId to follow the activation's
+                // key qualifier, its sequence number.
+                self.integrity_id_write = u32::from(sequence).wrapping_add(1);
+            }
+        }
+        let legitimate = !password.is_empty() && !self.pre_legitimized;
+        if legitimate {
+            self.legitimate_v1(password)?;
+        }
+        if family == KeyFamily::S71200 {
+            self.integrity_id_read = self.integrity_id_read.wrapping_add(1);
+            if !legitimate {
+                self.integrity_id_write = self.integrity_id_write.wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// The V1 password legitimation of a SessionKey session: read the challenge, answer it
+    /// with the second blob, check the reply.
+    fn legitimate_v1(&mut self, password: &str) -> Result<()> {
+        let key = self.session_key.clone().ok_or(Error::NotConnected)?;
+        let payload = keyed::challenge_read_payload(key.family, self.session_id, self.sequence);
+        let reply = self.request(
+            function::GET_VAR_SUBSTREAMED,
+            &payload,
+            keyed::challenge_read_tail(key.family),
+        )?;
+        let challenge = legitimation::decode_challenge(&reply).map_err(|e| match e {
+            crate::DecodeError::Remote(value) => Error::ReturnValue {
+                what: "legitimation challenge read",
+                value,
+            },
+            other => Error::Decode(other),
+        })?;
+        if challenge.len() != 20 {
+            return Err(Error::Protocol(format!(
+                "expected a 20-byte legitimation challenge, got {}",
+                challenge.len()
+            )));
+        }
+        let blob = loop {
+            match session_key::legitimation_blob(
+                key.family,
+                &key.public_key,
+                &challenge,
+                &key.key,
+                password,
+                &LegitimationDraws::random(),
+            ) {
+                Ok(blob) => break blob,
+                Err(session_key::BlobError::Infinity) => continue,
+                Err(e) => {
+                    return Err(Error::Protocol(format!(
+                        "cannot build the legitimation answer: {e:?}"
+                    )))
+                }
+            }
+        };
+        let payload = keyed::legitimation_payload(self.session_id, &blob);
+        let reply = self.request(function::SET_VAR_SUBSTREAMED, &payload, 4)?;
+        match keyed::legitimation_outcome(&self.last_raw_payload, &reply) {
+            LegitimationOutcome::Accepted => Ok(()),
+            LegitimationOutcome::WrongPassword(value) => Err(Error::Authentication(format!(
+                "the PLC refused the password (return value 0x{value:016X})"
+            ))),
+            LegitimationOutcome::Refused(value) => Err(Error::ReturnValue {
+                what: "legitimation",
+                value,
+            }),
+        }
+    }
+
+    /// The public key fingerprint of the V1 SessionKey in use, if any.
+    pub fn session_key_fingerprint(&self) -> Option<&str> {
+        self.session_key.as_ref().map(|k| k.fingerprint.as_str())
     }
 
     fn next_sequence(&mut self) -> u16 {
@@ -365,10 +609,36 @@ impl Client {
                 Assembled::Complete {
                     version,
                     data,
+                    fragments,
                     consumed,
                 } => {
                     self.stream.drain(..consumed);
-                    return Ok((version, data));
+                    let Some(key) = &self.session_key else {
+                        return Ok((version, data));
+                    };
+                    if version == version::SYSTEM_EVENT {
+                        return Ok((version, data));
+                    }
+                    if version != version::V3 {
+                        self.connected = false;
+                        return Err(Error::Integrity(format!(
+                            "a SessionKey session received an unsealed V{version} frame"
+                        )));
+                    }
+                    let mut verifier = FragmentVerifier::new(&key.key);
+                    let mut opened = Vec::with_capacity(data.len());
+                    let mut start = 0;
+                    for length in fragments {
+                        match verifier.open(&data[start..start + length]) {
+                            Ok(part) => opened.extend_from_slice(part),
+                            Err(e) => {
+                                self.connected = false;
+                                return Err(Error::Integrity(e.0.into()));
+                            }
+                        }
+                        start += length;
+                    }
+                    return Ok((version, opened));
                 }
                 Assembled::Incomplete => {
                     if self.stream.len() > MAX_MESSAGE_BYTES {
@@ -406,7 +676,7 @@ impl Client {
             }
             return Ok(None);
         }
-        if frame_version == version::V3 && !data.is_empty() {
+        if frame_version == version::V3 && self.session_key.is_none() && !data.is_empty() {
             // Without a SessionKey nothing verifies the V3 envelope, but the
             // application data starts after it.
             let skip = 1 + usize::from(data[0]);
@@ -475,10 +745,19 @@ impl Client {
         if !self.connected {
             return Err(Error::NotConnected);
         }
-        let flags = if flags_34(function) { 0x34 } else { 0x36 };
+        let flags = if self.session_key.is_some() || flags_34(function) {
+            0x34
+        } else {
+            0x36
+        };
         let sequence = self.send_request(function, payload, integrity_tail, flags)?;
         let (_, data) = self.receive_reply(function, sequence)?;
         let (header, payload) = message::split_response(&data)?;
+        self.last_raw_payload = payload.to_vec();
+        let payload = match &self.session_key {
+            Some(key) => keyed::reply_body(key.family, function, payload),
+            None => payload,
+        };
         if header.function == function::ERROR {
             let value = message::return_value(payload).unwrap_or(0);
             return Err(Error::ReturnValue {
@@ -519,7 +798,11 @@ impl Client {
             request.extend_from_slice(&integrity);
             request.extend_from_slice(payload);
         }
-        self.send_frame(&message::encode_frame(self.protocol_version, &request))?;
+        let frame = match &self.session_key {
+            Some(key) => keyed::seal_v3(&key.key, &request),
+            None => message::encode_frame(self.protocol_version, &request),
+        };
+        self.send_frame(&frame)?;
         if self.with_integrity_id {
             if read {
                 self.integrity_id_read = self.integrity_id_read.wrapping_add(1);
@@ -598,6 +881,16 @@ impl Client {
     /// Legitimates with a password (and, for a UMAC login, a user name) over TLS. Does
     /// nothing when the PLC already grants full access.
     pub fn authenticate(&mut self, password: &str, username: &str) -> Result<()> {
+        if self.session_key.is_some() {
+            if !username.is_empty() {
+                return Err(Error::Argument(
+                    "a V1 SessionKey session has no user names".into(),
+                ));
+            }
+            self.legitimate_v1(password)?;
+            self.protection_level = self.read_protection_level().ok();
+            return Ok(());
+        }
         if !self.tls_active() {
             return Err(Error::Tls("legitimation requires TLS".into()));
         }
@@ -688,7 +981,11 @@ impl Client {
         items: &[T],
         payload: impl Fn(&[T]) -> Vec<u8>,
     ) -> Result<Vec<(usize, usize)>> {
-        let overhead = 4 + 14 + if self.with_integrity_id { 5 } else { 0 } + 4;
+        let overhead = 4
+            + 14
+            + if self.with_integrity_id { 5 } else { 0 }
+            + if self.session_key.is_some() { 33 } else { 0 }
+            + 4;
         let fits = |chunk: &[T]| {
             (self.max_items_per_request == 0 || chunk.len() <= self.max_items_per_request)
                 && (self.max_request_bytes == 0

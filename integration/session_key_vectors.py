@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
+from s7commplus import _handshake
 from s7commplus.v1_session_key import handshake, key_derivation, legitimation
 from s7commplus.v1_session_key.keys import KeyFamily, get_public_key
 from s7commplus.v1_session_key.real_plc import checksum, curve, fingerprint, present
@@ -58,6 +59,7 @@ def main() -> None:
         "legitimation_key": [],
         "blob": [],
         "legitimation_blob": [],
+        "wire": [],
     }
     for i in range(8):
         s = stream(f"primitive/{i}")
@@ -122,6 +124,31 @@ def main() -> None:
                 "blinding": blinding.hex(),
                 "prng2": prng2.hex(),
                 "blob": answer.hex(),
+            }
+        )
+    # The request payloads around the SessionKey, byte for byte as s7commplus sends them.
+    version = bytes.fromhex("00170000013a823b00048101823f00151b313b36455337203231352d31414734302d305842302020203b56342e3200")
+    for i, (fp_name, family) in enumerate(cases):
+        case = vectors["blob"][i]
+        blob = bytes.fromhex(str(case["blob"]))
+        session_key = bytes.fromhex(str(case["session_key"]))
+        public_key = get_public_key(fp_name)
+        security_key = _handshake._encode_security_key_struct(public_key, family, blob, session_key)
+        session_id = 0x70000123 + i
+        frame = _handshake._build_session_setup_frame(session_id, 2, version, 1, security_key)
+        vectors["wire"].append(
+            {
+                "fingerprint": fp_name,
+                "session_id": session_id,
+                "blob": blob.hex(),
+                "session_key": session_key.hex(),
+                "server_session_version": version.hex(),
+                "security_key": security_key.hex(),
+                # The payload after the 14-byte request header, without the V2 frame.
+                "setup_payload": frame[4 + 14 : -4].hex(),
+                "activation_payload": _handshake._build_session_activate_payload(session_id, 3).hex(),
+                "challenge_read_payload": _handshake._build_v1_get_var_substreamed_payload(family, session_id, 303, 4).hex(),
+                "legitimation_payload": _handshake._build_v1_legitimation_payload(session_id, 5, bytes(range(248)), family).hex(),
             }
         )
     OUT.parent.mkdir(parents=True, exist_ok=True)

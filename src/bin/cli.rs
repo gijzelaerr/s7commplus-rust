@@ -3,7 +3,9 @@
 //! usage: s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]
 //!
 //! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --password P, --username U,
-//! --max-items N, --max-request-bytes N, --timeout SECONDS.
+//! --max-items N, --max-request-bytes N, --timeout SECONDS,
+//! --session-key-fingerprint FF:HHHHHHHHHHHHHHHH (the public key of a V1 SessionKey PLC
+//! that names only its key family), --test-key2 HEX (emulator tests only).
 //!
 //! Commands:
 //!   info                          session id, version, TLS, protection level, device
@@ -100,6 +102,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--password" => options.password = Some(value()?),
             "--username" => options.username = Some(value()?),
+            "--session-key-fingerprint" => options.session_key_fingerprint = Some(value()?),
+            "--test-key2" => {
+                let key2 = parse_hex(&value()?)?;
+                options.test_key2 = Some(key2.try_into().map_err(|_| "key2 is 24 bytes")?);
+            }
             "--max-items" => options.max_items_per_request = number(&value()?)?,
             "--max-request-bytes" => options.max_request_bytes = number(&value()?)?,
             "--timeout" => {
@@ -136,6 +143,9 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             println!("session 0x{:08x}", client.session_id());
             println!("version {}", client.protocol_version());
             println!("tls {}", client.tls_active());
+            if let Some(fingerprint) = client.session_key_fingerprint() {
+                println!("session-key {fingerprint}");
+            }
             match client.protection_level() {
                 Some(level) => println!("protection-level {level}"),
                 None => println!("protection-level none"),

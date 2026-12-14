@@ -1,0 +1,338 @@
+"""End-to-end tests of the Rust client against the Python s7commplus emulator.
+
+Starts emulators in this process and runs target/release/s7commplus-cli against them:
+
+- a plain V1 session, with whole replies and with replies split into 8-byte fragments;
+- a V2 session over TLS (records inside COTP), with the certificate pinned and with a
+  CA, and with a wrong pin, which must fail;
+- password legitimation over TLS, legacy (S7-1500 FW V2.9) and new (FW V3.1, AES with
+  the TLS 1.3 OMS exporter secret), with the right and a wrong password.
+
+Each data check also reads back through the Python client, so both agree on the PLC's
+memory.
+
+usage: run.py
+"""
+
+import datetime
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from s7commplus import Client
+from s7commplus.protocol import AccessLevel, ProtocolVersion
+from s7commplus.server import S7CommPlusServer
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = (
+    ROOT
+    / "target"
+    / "release"
+    / ("s7commplus-cli.exe" if os.name == "nt" else "s7commplus-cli")
+)
+
+LEGACY_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V2.9"
+NEW_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V3.1"
+
+failures = 0
+
+
+def cli(
+    port: int, *args: str, flags: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(CLI), *flags, "127.0.0.1", str(port), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def expect(condition: bool, message: str) -> None:
+    global failures
+    if condition:
+        print(f"ok: {message}")
+    else:
+        failures += 1
+        print(f"FAIL: {message}")
+
+
+def certificate(directory: str) -> tuple[str, str, str]:
+    """A self-signed ECDSA P-256 certificate for 127.0.0.1: its path, its key's path and its SHA-256."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    import ipaddress
+
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = os.path.join(directory, "plc.pem")
+    key_path = os.path.join(directory, "plc.key")
+    with open(cert_path, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as f:
+        f.write(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+    return (
+        cert_path,
+        key_path,
+        hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest(),
+    )
+
+
+@contextmanager
+def emulator(
+    tls: tuple[str, str] | None = None, **options: object
+) -> Iterator[S7CommPlusServer]:
+    version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
+    server = S7CommPlusServer(protocol_version=version, **options)  # type: ignore[arg-type]
+    server.register_raw_db(1, bytearray(range(16)))
+    server.register_raw_db(7, bytearray(4))
+    if tls:
+        server.start(
+            host="127.0.0.1", port=0, use_tls=True, tls_cert=tls[0], tls_key=tls[1]
+        )
+    else:
+        server.start(host="127.0.0.1", port=0)
+    time.sleep(0.05)
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def python_client(
+    port: int, tls_ca: str | None = None, password: str | None = None
+) -> Client:
+    client = Client()
+    if tls_ca:
+        client.connect(
+            "127.0.0.1", port=port, use_tls=True, tls_ca=tls_ca, password=password
+        )
+    else:
+        client.connect("127.0.0.1", port=port)
+    return client
+
+
+def data_checks(
+    port: int, label: str, flags: tuple[str, ...] = (), tls_ca: str | None = None
+) -> None:
+    def run(
+        *args: str, extra: tuple[str, ...] = ()
+    ) -> subprocess.CompletedProcess[str]:
+        return cli(port, *args, flags=flags + extra)
+
+    info = run("info")
+    expect(
+        info.returncode == 0 and "session" in info.stdout,
+        f"{label}: info: {info.stdout!r} {info.stderr!r}",
+    )
+    read = run("read", "1", "2", "4")
+    expect(
+        read.returncode == 0 and read.stdout.strip() == "02030405",
+        f"{label}: read DB1.2..6: {read.stdout!r} {read.stderr!r}",
+    )
+    whole = run("read", "1", "0", "16")
+    expect(
+        whole.stdout.strip() == bytes(range(16)).hex(),
+        f"{label}: read DB1.0..16: {whole.stdout!r} {whole.stderr!r}",
+    )
+    write = run("write", "1", "0", "aabb")
+    expect(write.returncode == 0, f"{label}: write DB1.0..2: {write.stderr!r}")
+    after = run("read", "1", "0", "4")
+    expect(
+        after.stdout.strip() == "aabb0203",
+        f"{label}: read after write: {after.stdout!r}",
+    )
+
+    items = ["1:0:4", "7:0:4", "99:0:1", "1:12:4", "1:14:4"]
+    multi = run("read-multi", *items, extra=("--max-items", "2"))
+    lines = multi.stdout.splitlines()
+    expect(
+        multi.returncode == 0
+        and len(lines) == 5
+        and lines[:2] == ["aabb0203", "00000000"]
+        and lines[3] == "0c0d0e0f"
+        and lines[2].startswith("error ")
+        and lines[4].startswith("error "),
+        f"{label}: read-multi over three requests: {multi.stdout!r} {multi.stderr!r}",
+    )
+    one = run(
+        "read-multi", *items, extra=("--max-items", "0", "--max-request-bytes", "0")
+    )
+    expect(
+        one.stdout == multi.stdout,
+        f"{label}: read-multi in one request agrees: {one.stdout!r}",
+    )
+    too_large = run("read-multi", "1:0:4", extra=("--max-request-bytes", "50"))
+    expect(
+        too_large.returncode != 0 and "alone needs" in too_large.stderr,
+        f"{label}: an item too large is refused: {too_large.stderr.strip()!r}",
+    )
+    written = run(
+        "write-multi", "7:0:0102", "99:0:aa", "7:2:0304", extra=("--max-items", "1")
+    )
+    wl = written.stdout.splitlines()
+    expect(
+        written.returncode == 0
+        and len(wl) == 3
+        and wl[0] == "ok"
+        and wl[2] == "ok"
+        and wl[1].startswith("error "),
+        f"{label}: write-multi over three requests: {written.stdout!r} {written.stderr!r}",
+    )
+    lids = run("read-lids", "0x8A0E0001", "3", "0", "4")
+    expect(
+        lids.returncode == 0 and lids.stdout.strip() == "0x14 aabb0203",
+        f"{label}: read-lids DB1 [3, 0, 4]: {lids.stdout!r} {lids.stderr!r}",
+    )
+    browse = run("browse")
+    expect(
+        browse.returncode == 0 and browse.stdout.split("\n")[:2] == ["1 DB1", "7 DB7"],
+        f"{label}: browse: {browse.stdout!r} {browse.stderr!r}",
+    )
+    missing = run("read", "99", "0", "1")
+    expect(
+        missing.returncode != 0,
+        f"{label}: read of a missing DB fails: {missing.stderr.strip()!r}",
+    )
+
+    client = python_client(port, tls_ca)
+    try:
+        expect(
+            client.db_read(1, 0, 4).hex() == "aabb0203",
+            f"{label}: the Python client reads the Rust client's write",
+        )
+        expect(
+            client.db_read(7, 0, 4).hex() == "01020304",
+            f"{label}: the Python client reads the Rust write-multi",
+        )
+        client.db_write(7, 0, b"\x0a\x0b")
+    finally:
+        client.disconnect()
+    mine = run("read", "7", "0", "4")
+    expect(
+        mine.stdout.strip() == "0a0b0304",
+        f"{label}: the Rust client reads the Python client's write: {mine.stdout!r}",
+    )
+
+
+def plain_checks() -> None:
+    with emulator() as server:
+        data_checks(server.port, "plain V1")
+    with emulator(max_response_pdu=8) as server:
+        data_checks(server.port, "plain V1, 8-byte fragments")
+
+
+def tls_checks(directory: str) -> None:
+    cert_path, key_path, pin = certificate(directory)
+    with emulator((cert_path, key_path)) as server:
+        info = cli(server.port, "info", flags=("--tls-pin", pin))
+        expect(
+            info.returncode == 0
+            and "tls true" in info.stdout
+            and "version 2" in info.stdout,
+            f"TLS: info: {info.stdout!r} {info.stderr!r}",
+        )
+        data_checks(
+            server.port, "TLS V2, pinned", flags=("--tls-pin", pin), tls_ca=cert_path
+        )
+        ca = cli(server.port, "read", "1", "0", "2", flags=("--tls-ca", cert_path))
+        expect(
+            ca.returncode == 0 and ca.stdout.strip() == "aabb",
+            f"TLS: verified against the CA: {ca.stdout!r} {ca.stderr!r}",
+        )
+        wrong = cli(server.port, "info", flags=("--tls-pin", "00" * 32))
+        expect(
+            wrong.returncode != 0 and "pinned" in wrong.stderr,
+            f"TLS: a wrong pin is refused: {wrong.stderr.strip()!r}",
+        )
+    with emulator((cert_path, key_path), max_response_pdu=8) as server:
+        data_checks(
+            server.port,
+            "TLS V2, 8-byte fragments",
+            flags=("--tls-pin", pin),
+            tls_ca=cert_path,
+        )
+
+    for device, mode in ((LEGACY_DEVICE, "legacy"), (NEW_DEVICE, "new")):
+        options = {
+            "device_string": device,
+            "protection_level": AccessLevel.HMI_ACCESS,
+            "password": "secret",
+        }
+        with emulator((cert_path, key_path), **options) as server:
+            flags = ("--tls-pin", pin)
+            before = cli(server.port, "info", flags=flags)
+            expect(
+                "protection-level 3" in before.stdout and device in before.stdout,
+                f"{mode} legitimation: level 3 and the device string before a login: {before.stdout!r} {before.stderr!r}",
+            )
+            good = cli(server.port, "info", flags=flags + ("--password", "secret"))
+            expect(
+                good.returncode == 0 and "protection-level 0" in good.stdout,
+                f"{mode} legitimation: the right password drops the level: {good.stdout!r} {good.stderr!r}",
+            )
+            bad = cli(server.port, "info", flags=flags + ("--password", "wrong"))
+            expect(
+                bad.returncode != 0 and "authentication failed" in bad.stderr,
+                f"{mode} legitimation: a wrong password is refused: {bad.stderr.strip()!r}",
+            )
+            read = cli(
+                server.port,
+                "read",
+                "1",
+                "2",
+                "4",
+                flags=flags + ("--password", "secret"),
+            )
+            expect(
+                read.stdout.strip() == "02030405",
+                f"{mode} legitimation: read after the login: {read.stdout!r} {read.stderr!r}",
+            )
+
+
+def main() -> None:
+    if not CLI.exists():
+        raise SystemExit(f"{CLI} is missing; run cargo build --release first")
+    plain_checks()
+    with tempfile.TemporaryDirectory() as directory:
+        tls_checks(directory)
+    if failures:
+        raise SystemExit(f"integration: {failures} checks failed")
+    print("integration: all checks passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

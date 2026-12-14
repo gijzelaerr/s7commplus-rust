@@ -374,15 +374,77 @@ def subscription_checks(
         )
 
 
+def device_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """Operating state, clock and identification, each checked against the emulator or the Python client."""
+    with emulator(tls) as server:
+        state = cli(server.port, "cpu-state", flags=flags)
+        expect(
+            state.stdout.strip() == "RUN",
+            f"{label}: cpu-state in RUN: {state.stdout!r} {state.stderr!r}",
+        )
+        stop = cli(server.port, "stop", flags=flags)
+        expect(
+            stop.returncode == 0 and str(server.cpu_state.name) == "STOP",
+            f"{label}: stop: {server.cpu_state!r} {stop.stderr!r}",
+        )
+        state = cli(server.port, "cpu-state", flags=flags)
+        expect(
+            state.stdout.strip() == "STOP",
+            f"{label}: cpu-state in STOP: {state.stdout!r}",
+        )
+        run = cli(server.port, "run", flags=flags)
+        expect(
+            run.returncode == 0 and str(server.cpu_state.name) == "RUN",
+            f"{label}: run: {server.cpu_state!r} {run.stderr!r}",
+        )
+        when = 1_765_000_000_123_456_000
+        written = cli(server.port, "set-time", str(when), flags=flags)
+        read = cli(server.port, "time", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            python_time = client.get_plc_time()
+            identification = client.read_identification()
+        finally:
+            client.disconnect()
+        expect(
+            written.returncode == 0
+            and int(read.stdout.strip()) // 1000 == when // 1000
+            and int(python_time.timestamp() * 1_000_000) == when // 1000,
+            f"{label}: set-time and time, read back by Python: {read.stdout!r} {python_time} {written.stderr!r}",
+        )
+        identify = cli(server.port, "identify", flags=flags)
+        fields = dict(line.split(" ", 1) for line in identify.stdout.splitlines())
+        expected = {
+            "order-number": identification.order_number,
+            "serial-number": identification.serial_number,
+            "hardware-revision": str(identification.hardware_revision),
+            "firmware": identification.firmware,
+            "plant-designation": identification.plant_designation,
+            "location": identification.location,
+            "installation-date": identification.installation_date,
+            "additional-information": identification.additional_information,
+            "module-name": identification.module_name,
+        }
+        expect(
+            identify.returncode == 0
+            and {k: (None if v == "-" else v) for k, v in fields.items()} == expected,
+            f"{label}: identify matches Python: {fields!r} {expected!r} {identify.stderr!r}",
+        )
+
+
 def main() -> None:
     if not CLI.exists():
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
     plain_checks()
     subscription_checks("plain V1", None, ())
+    device_checks("plain V1", None, (), None)
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)
         subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
+        device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

@@ -50,6 +50,10 @@ pub struct ConnectOptions {
     /// the SessionKey blob instead of a random one. Never set it with a real PLC.
     #[doc(hidden)]
     pub test_key2: Option<[u8; 24]>,
+    /// Renew the session key of a V1 SessionKey session when it is this old, before the
+    /// next request: TIA Portal renews every 30 minutes and the PLC ends a session whose
+    /// key expires. `None` never renews.
+    pub session_key_renewal: Option<Duration>,
     /// The called TSAP: `SIMATIC-ROOT-HMI` (default), `SIMATIC-ROOT-ES` or similar.
     pub remote_tsap: Vec<u8>,
     /// Most items one multi-item read or write request carries (0: no limit).
@@ -70,6 +74,7 @@ impl Default for ConnectOptions {
             username: None,
             session_key_fingerprint: None,
             test_key2: None,
+            session_key_renewal: Some(Duration::from_secs(25 * 60)),
             remote_tsap: REMOTE_TSAP.to_vec(),
             max_items_per_request: 50,
             max_request_bytes: 900,
@@ -121,6 +126,11 @@ pub struct Client {
     oms_secret: Option<[u8; 32]>,
     /// The session key of a V1 SessionKey session: every frame is then a sealed V3 frame.
     session_key: Option<SessionKey>,
+    /// When the session key was installed, for its renewal.
+    session_key_since: Instant,
+    session_key_renewal: Option<Duration>,
+    test_key2: Option<[u8; 24]>,
+    renewing: bool,
     /// The CreateObject reply said the session is already legitimized.
     pre_legitimized: bool,
     /// The last reply payload as received, before a leading IntegrityId was taken off.
@@ -184,6 +194,33 @@ const MAX_SYSTEM_EVENTS: usize = 16;
 const MAX_STALE_REPLIES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// The 24-byte session key and the SecurityKey struct for a challenge, with fresh
+/// random draws (key2 fixed by `test_key2` for the emulator).
+fn security_key_for(
+    family: KeyFamily,
+    public_key: &[u8],
+    challenge: &[u8],
+    test_key2: Option<[u8; 24]>,
+) -> Result<([u8; 24], Vec<u8>)> {
+    let (blob, key) = loop {
+        let mut draws = BlobDraws::random();
+        if let Some(key2) = test_key2 {
+            draws.key2 = key2;
+        }
+        match session_key::build_blob(family, public_key, challenge, &draws) {
+            Ok(result) => break result,
+            Err(session_key::BlobError::Infinity) => continue,
+            Err(e) => {
+                return Err(Error::Protocol(format!(
+                    "cannot build the SessionKey blob: {e:?}"
+                )))
+            }
+        }
+    };
+    let security_key = keyed::security_key_struct(family, public_key, &key, &blob);
+    Ok((key, security_key))
+}
+
 /// A return value's service code: the signed low 16 bits for the OMS source (0), the
 /// signed low 32 bits otherwise.
 fn return_value_code(value: u64) -> i64 {
@@ -230,6 +267,10 @@ impl Client {
             protection_level: None,
             oms_secret: None,
             session_key: None,
+            session_key_since: Instant::now(),
+            session_key_renewal: options.session_key_renewal,
+            test_key2: options.test_key2,
+            renewing: false,
             pre_legitimized: false,
             last_raw_payload: Vec::new(),
             request_timeout: options.request_timeout,
@@ -371,6 +412,7 @@ impl Client {
         }
         if let Some((key, _)) = pending_key {
             self.session_key = Some(key);
+            self.session_key_since = Instant::now();
             self.with_integrity_id = true;
             self.integrity_id_read = 0;
             self.integrity_id_write = 0;
@@ -449,22 +491,7 @@ impl Client {
         }
         let public_key = session_key::public_key(&fingerprint)
             .ok_or_else(|| Error::Protocol(format!("no bundled public key for {fingerprint}")))?;
-        let (blob, key) = loop {
-            let mut draws = BlobDraws::random();
-            if let Some(key2) = test_key2 {
-                draws.key2 = key2;
-            }
-            match session_key::build_blob(family, &public_key, challenge, &draws) {
-                Ok(result) => break result,
-                Err(session_key::BlobError::Infinity) => continue,
-                Err(e) => {
-                    return Err(Error::Protocol(format!(
-                        "cannot build the SessionKey blob: {e:?}"
-                    )))
-                }
-            }
-        };
-        let security_key = keyed::security_key_struct(family, &public_key, &key, &blob);
+        let (key, security_key) = security_key_for(family, &public_key, challenge, test_key2)?;
         Ok((
             SessionKey {
                 key,
@@ -474,6 +501,78 @@ impl Client {
             },
             security_key,
         ))
+    }
+
+    /// Renews the session key of a V1 SessionKey session: reads a fresh challenge (address
+    /// 303), writes a new SecurityKey to address 1830 with SetVariable, and seals the
+    /// requests after the reply with the new key (s7commplus `_renew_session_key_locked`).
+    /// Runs on its own before a request once the key is `session_key_renewal` old.
+    pub fn renew_session_key(&mut self) -> Result<()> {
+        let Some(current) = self.session_key.clone() else {
+            return Err(Error::Argument("not a V1 SessionKey session".into()));
+        };
+        self.renewing = true;
+        let result = self.renew_inner(&current);
+        self.renewing = false;
+        if result.is_err() {
+            // A refused renewal is not retried: the PLC ends the session when the key
+            // expires, so the caller has to reconnect before then.
+            self.session_key_renewal = None;
+        }
+        result
+    }
+
+    fn renew_inner(&mut self, current: &SessionKey) -> Result<()> {
+        let payload =
+            message::get_var_substreamed_payload(self.session_id, ids::SERVER_SESSION_REQUEST);
+        let reply = self.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
+        let challenge = legitimation::decode_challenge(&reply).map_err(|e| match e {
+            crate::DecodeError::Remote(value) => Error::ReturnValue {
+                what: "SessionKey renewal challenge read",
+                value,
+            },
+            other => Error::Decode(other),
+        })?;
+        if challenge.len() != 20 {
+            return Err(Error::Protocol(format!(
+                "SessionKey renewal returned a {}-byte challenge",
+                challenge.len()
+            )));
+        }
+        let (key, security_key) = security_key_for(
+            current.family,
+            &current.public_key,
+            &challenge,
+            self.test_key2,
+        )?;
+        let payload = message::set_variable_payload(
+            self.session_id,
+            keyed::SESSION_SETUP_LEGITIMATION,
+            &security_key,
+        );
+        let refused = "SessionKey renewal (the PLC refused the new key)";
+        let reply = match self.request(function::SET_VARIABLE, &payload, 4) {
+            Ok(reply) => reply,
+            Err(Error::ReturnValue { value, .. }) => {
+                return Err(Error::ReturnValue {
+                    what: refused,
+                    value,
+                })
+            }
+            Err(e) => return Err(e),
+        };
+        let value = message::return_value(&reply)?;
+        if value & 0x8000 != 0 {
+            return Err(Error::ReturnValue {
+                what: refused,
+                value,
+            });
+        }
+        if let Some(installed) = &mut self.session_key {
+            installed.key = key;
+        }
+        self.session_key_since = Instant::now();
+        Ok(())
     }
 
     /// What follows an accepted SecurityKey: the activation (S7-1500), the password
@@ -744,6 +843,14 @@ impl Client {
     ) -> Result<Vec<u8>> {
         if !self.connected {
             return Err(Error::NotConnected);
+        }
+        if let (Some(key), Some(every)) = (&self.session_key, self.session_key_renewal) {
+            if !self.renewing
+                && keyed::renews_session_key(key.family)
+                && self.session_key_since.elapsed() >= every
+            {
+                self.renew_session_key()?;
+            }
         }
         let flags = if self.session_key.is_some() || flags_34(function) {
             0x34

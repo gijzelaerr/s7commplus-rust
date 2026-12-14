@@ -190,6 +190,12 @@ fn wire_payloads_match_python() {
             to_hex(&keyed::challenge_read_payload(family, session_id, 4)),
             case["challenge_read_payload"].as_str().unwrap()
         );
+        let renewal = s7commplus::message::set_variable_payload(
+            session_id,
+            keyed::SESSION_SETUP_LEGITIMATION,
+            &security_key,
+        );
+        assert_eq!(to_hex(&renewal), case["renewal_payload"].as_str().unwrap());
         let answer: Vec<u8> = (0..=247u8).collect();
         assert_eq!(
             to_hex(&keyed::legitimation_payload(session_id, &answer)),

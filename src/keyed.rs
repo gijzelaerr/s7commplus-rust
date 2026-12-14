@@ -287,6 +287,14 @@ pub fn sends_activation(family: KeyFamily) -> bool {
     family == KeyFamily::S71500
 }
 
+/// Whether a session of this key family renews its SessionKey: S7-1200 (a CPU 1214C FW
+/// V4.2 accepts it, s7commplus#169) and S7-1500 (a CPU 1512SP F-1 PN FW V2.6 accepts it
+/// once the write counter follows the activation, s7commplus#248). PLCSIM resets the
+/// connection (s7commplus#83).
+pub fn renews_session_key(family: KeyFamily) -> bool {
+    matches!(family, KeyFamily::S71200 | KeyFamily::S71500)
+}
+
 /// The activation: SetVariable of USINT 5 to address 323, the key qualifier carrying
 /// the request's own sequence number, three fill bytes.
 pub fn activation_payload(session_id: u32, sequence: u16) -> Vec<u8> {

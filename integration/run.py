@@ -87,7 +87,11 @@ def give_python_client_key2() -> None:
     """The Python client builds its blob with KEY2, so it derives the emulator's key."""
     original = authenticator.RealPlcAuthenticator.__init__
 
-    def with_key2(self: authenticator.RealPlcAuthenticator, key1: bytes | None = None, key2: bytes | None = None) -> None:
+    def with_key2(
+        self: authenticator.RealPlcAuthenticator,
+        key1: bytes | None = None,
+        key2: bytes | None = None,
+    ) -> None:
         original(self, key1, KEY2)
 
     authenticator.RealPlcAuthenticator.__init__ = with_key2  # type: ignore[method-assign]
@@ -159,12 +163,17 @@ def certificate(directory: str) -> tuple[str, str, str]:
 
 @contextmanager
 def emulator(
-    tls: tuple[str, str] | None = None, fingerprint: str | None = None, **options: object
+    tls: tuple[str, str] | None = None,
+    fingerprint: str | None = None,
+    **options: object,
 ) -> Iterator[S7CommPlusServer]:
     version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
     if fingerprint is not None:
         server: S7CommPlusServer = SessionKeyServer(
-            public_key_fingerprint=fingerprint, session_challenge=CHALLENGE, session_key=SESSION_KEY, **options  # type: ignore[arg-type]
+            public_key_fingerprint=fingerprint,
+            session_challenge=CHALLENGE,
+            session_key=SESSION_KEY,
+            **options,  # type: ignore[arg-type]
         )
     else:
         server = S7CommPlusServer(protocol_version=version, **options)  # type: ignore[arg-type]
@@ -375,7 +384,10 @@ def tls_checks(directory: str) -> None:
 
 
 def subscription_checks(
-    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], fingerprint: str | None = None
+    label: str,
+    tls: tuple[str, str] | None,
+    flags: tuple[str, ...],
+    fingerprint: str | None = None,
 ) -> None:
     """A data subscription on DB3's Int (LID 2) and a missing DB9: the initial value,
     a change written in the emulator, and the error for the missing item."""
@@ -431,23 +443,63 @@ def sessionkey_checks() -> None:
     for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
         family = fingerprint[:2]
         for max_response_pdu in (None, 8):
-            label = f"SessionKey family {family}" + (", 8-byte fragments" if max_response_pdu else "")
-            with emulator(fingerprint=fingerprint, max_response_pdu=max_response_pdu) as server:
+            label = f"SessionKey family {family}" + (
+                ", 8-byte fragments" if max_response_pdu else ""
+            )
+            with emulator(
+                fingerprint=fingerprint, max_response_pdu=max_response_pdu
+            ) as server:
                 info = cli(server.port, "info", flags=key2)
                 expect(
-                    info.returncode == 0 and f"session-key {fingerprint}" in info.stdout and "tls false" in info.stdout,
+                    info.returncode == 0
+                    and f"session-key {fingerprint}" in info.stdout
+                    and "tls false" in info.stdout,
                     f"{label}: info: {info.stdout!r} {info.stderr!r}",
                 )
                 data_checks(server.port, label, flags=key2)
-                legitimated = cli(server.port, "read", "1", "2", "4", flags=key2 + ("--password", "secret"))
+                legitimated = cli(
+                    server.port,
+                    "read",
+                    "1",
+                    "2",
+                    "4",
+                    flags=key2 + ("--password", "secret"),
+                )
                 expect(
-                    legitimated.returncode == 0 and legitimated.stdout.strip() == "02030405",
+                    legitimated.returncode == 0
+                    and legitimated.stdout.strip() == "02030405",
                     f"{label}: read after the V1 legitimation: {legitimated.stdout!r} {legitimated.stderr!r}",
                 )
-                wrong_key = cli(server.port, "read", "1", "0", "1", flags=("--test-key2", "00" * 24))
+                wrong_key = cli(
+                    server.port, "read", "1", "0", "1", flags=("--test-key2", "00" * 24)
+                )
                 expect(
                     wrong_key.returncode != 0,
                     f"{label}: another session key fails: {wrong_key.stderr.strip()!r}",
+                )
+            # A renewal: the emulator serves the challenge at 303 only with a protection
+            # level and a password, and accepts one renewal to the key it is given.
+            options = {
+                "protection_level": AccessLevel.FULL_ACCESS,
+                "password": "secret",
+                "renewal_session_keys": [SESSION_KEY],
+                "max_response_pdu": max_response_pdu,
+            }
+            with emulator(fingerprint=fingerprint, **options) as server:
+                renewed = cli(server.port, "renew", flags=key2)
+                expect(
+                    renewed.returncode == 0 and renewed.stdout.strip() == "renewed",
+                    f"{label}: SessionKey renewal: {renewed.stdout!r} {renewed.stderr!r}",
+                )
+                refused = cli(server.port, "renew", flags=key2)
+                expect(
+                    refused.returncode != 0 and "refused the new key" in refused.stderr,
+                    f"{label}: a renewal the PLC refuses fails: {refused.stderr.strip()!r}",
+                )
+                after = cli(server.port, "read", "1", "2", "4", flags=key2)
+                expect(
+                    after.returncode == 0 and after.stdout.strip() == "02030405",
+                    f"{label}: a new session reads after the renewals: {after.stdout!r} {after.stderr!r}",
                 )
 
 
@@ -457,10 +509,14 @@ def main() -> None:
     plain_checks()
     subscription_checks("plain V1", None, ())
 
-
     sessionkey_checks()
     for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
-        subscription_checks(f"SessionKey family {fingerprint[:2]}", None, ("--test-key2", KEY2.hex()), fingerprint)
+        subscription_checks(
+            f"SessionKey family {fingerprint[:2]}",
+            None,
+            ("--test-key2", KEY2.hex()),
+            fingerprint,
+        )
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)

@@ -17,6 +17,7 @@
 //!   write-area I|Q|M START HEX
 //!   read-lids AREA LID...         `0xDATATYPE HEX` of the value
 //!   browse                        `NUMBER NAME` per data block
+//!   renew                         renew the V1 SessionKey now, then print `renewed`
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
 //!                                 sequences (`8A0E0001.2`), one line each:
@@ -227,6 +228,10 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                         .map_err(e)?
                 )
             );
+        }
+        ("renew", []) => {
+            client.renew_session_key().map_err(e)?;
+            println!("renewed");
         }
         ("browse", []) => {
             for block in client.list_datablocks().map_err(e)? {

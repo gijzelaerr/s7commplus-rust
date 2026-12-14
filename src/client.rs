@@ -131,6 +131,10 @@ pub struct Client {
     session_key_renewal: Option<Duration>,
     test_key2: Option<[u8; 24]>,
     renewing: bool,
+    /// The key family (two hex digits) whose bundled keys `connect` should probe.
+    probe_family: Option<String>,
+    /// The session setup with a SecurityKey is sent and not yet accepted.
+    awaiting_key_setup: bool,
     /// The CreateObject reply said the session is already legitimized.
     pre_legitimized: bool,
     /// The last reply payload as received, before a leading IntegrityId was taken off.
@@ -194,6 +198,42 @@ const MAX_SYSTEM_EVENTS: usize = 16;
 const MAX_STALE_REPLIES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Why one connection attempt failed, for `Client::connect`'s key probing.
+struct ConnectFailure {
+    error: Error,
+    /// The PLC named only this key family.
+    probe_family: Option<String>,
+    /// The PLC refused (or dropped the session at) the setup with the candidate key.
+    candidate_rejected: bool,
+}
+
+/// Whether a ServerSessionVersion names an S7-1500: an order number `6ES7 51x-` or the
+/// SIPLUS `6AG1 51x-` (s7commplus `_S7_1500_ORDER_NUMBER`). Such a PLC on FW V1.8 sends
+/// a challenge without a key id, and accepts a bundled family-00 key (TIA Portal V21
+/// capture of 2026-11-30).
+fn names_s7_1500(server_session_version: &[u8]) -> bool {
+    [b"6ES7 51", b"6AG1 51"].iter().any(|pattern| {
+        server_session_version.windows(pattern.len() + 2).any(|w| {
+            &w[..pattern.len()] == *pattern
+                && w[pattern.len()].is_ascii_digit()
+                && w[pattern.len() + 1] == b'-'
+        })
+    })
+}
+
+#[cfg(test)]
+mod names_s7_1500_tests {
+    #[test]
+    fn order_numbers() {
+        assert!(super::names_s7_1500(
+            b"\x00\x15\x1b1;6ES7 512-1SK01-0AB0 ;V1.8"
+        ));
+        assert!(super::names_s7_1500(b"1;6AG1 511-1AK02-2AB0 ;V2.9"));
+        assert!(!super::names_s7_1500(b"1;6ES7 215-1AG40-0XB0 ;V4.2"));
+        assert!(!super::names_s7_1500(b"1;6ES7 51"));
+    }
+}
+
 /// The 24-byte session key and the SecurityKey struct for a challenge, with fresh
 /// random draws (key2 fixed by `test_key2` for the emulator).
 fn security_key_for(
@@ -247,10 +287,53 @@ fn hex(data: &[u8]) -> String {
 
 impl Client {
     /// Connects and opens a session.
+    ///
+    /// A V1 SessionKey PLC that names only its key family (or, an S7-1500 on FW V1.8, no
+    /// key at all) gets each bundled public key of that family in turn, one session per
+    /// candidate, until one is accepted, as s7commplus probes them; pass
+    /// `session_key_fingerprint` to name the key instead.
     pub fn connect(host: &str, options: &ConnectOptions) -> Result<Client> {
+        let failure = match Client::connect_once(host, options) {
+            Ok(client) => return Ok(client),
+            Err(failure) => failure,
+        };
+        let Some(family) = failure
+            .probe_family
+            .filter(|_| options.session_key_fingerprint.is_none())
+        else {
+            return Err(failure.error);
+        };
+        let mut last = failure.error;
+        for candidate in family_fingerprints(&family) {
+            let mut attempt = options.clone();
+            attempt.session_key_fingerprint = Some(candidate.to_string());
+            match Client::connect_once(host, &attempt) {
+                Ok(client) => return Ok(client),
+                Err(failure) if failure.candidate_rejected => last = failure.error,
+                Err(failure) => return Err(failure.error),
+            }
+        }
+        Err(match last {
+            Error::ReturnValue { value, .. } => Error::ReturnValue {
+                what: "SessionSetup (the PLC refused every bundled public key of its family)",
+                value,
+            },
+            other => other,
+        })
+    }
+
+    fn connect_once(
+        host: &str,
+        options: &ConnectOptions,
+    ) -> std::result::Result<Client, ConnectFailure> {
+        let fail = |error| ConnectFailure {
+            error,
+            probe_family: None,
+            candidate_rejected: false,
+        };
         let deadline = Instant::now() + options.timeout;
-        let iso =
-            IsoConnection::connect(host, options.port, options.timeout, &options.remote_tsap)?;
+        let iso = IsoConnection::connect(host, options.port, options.timeout, &options.remote_tsap)
+            .map_err(fail)?;
         let mut client = Client {
             iso,
             #[cfg(feature = "tls")]
@@ -271,6 +354,8 @@ impl Client {
             session_key_renewal: options.session_key_renewal,
             test_key2: options.test_key2,
             renewing: false,
+            probe_family: None,
+            awaiting_key_setup: false,
             pre_legitimized: false,
             last_raw_payload: Vec::new(),
             request_timeout: options.request_timeout,
@@ -286,9 +371,14 @@ impl Client {
             connected: false,
         };
         let result = client.handshake(host, options, deadline);
-        if let Err(e) = result {
+        if let Err(error) = result {
+            client.connected = false;
             client.iso.close();
-            return Err(e);
+            return Err(ConnectFailure {
+                error,
+                probe_family: client.probe_family.take(),
+                candidate_rejected: client.awaiting_key_setup,
+            });
         }
         Ok(client)
     }
@@ -364,12 +454,17 @@ impl Client {
             reply.return_value != 0 && return_value_code(reply.return_value) == 17;
         // A V1 PLC without TLS that sends a challenge wants the SessionKey handshake.
         let pending_key = match (&reply.challenge, use_tls) {
-            (Some(challenge), false) => Some(self.prepare_session_key(
-                challenge,
-                reply.fingerprint.as_deref(),
-                options.session_key_fingerprint.as_deref(),
-                options.test_key2,
-            )?),
+            (Some(challenge), false) => Some(
+                self.prepare_session_key(
+                    challenge,
+                    reply
+                        .fingerprint
+                        .as_deref()
+                        .or_else(|| names_s7_1500(&server_session_version).then_some("00")),
+                    options.session_key_fingerprint.as_deref(),
+                    options.test_key2,
+                )?,
+            ),
             _ => None,
         };
         self.server_session_version = Some(server_session_version.clone());
@@ -397,6 +492,7 @@ impl Client {
                 self.qualifier_form(),
             )),
         }
+        self.awaiting_key_setup = pending_key.is_some();
         self.send_frame(&message::encode_frame(version::V2, &request))?;
         let (_, data) = self.receive_reply(function::SET_MULTI_VARIABLES, sequence)?;
         let rv = message::return_value(&data[10..])?;
@@ -410,6 +506,7 @@ impl Client {
                 value: rv,
             });
         }
+        self.awaiting_key_setup = false;
         if let Some((key, _)) = pending_key {
             self.session_key = Some(key);
             self.session_key_since = Instant::now();
@@ -467,6 +564,7 @@ impl Client {
             }
             (None, Some(configured)) => configured.to_string(),
             (Some(family), None) => {
+                self.probe_family = Some(family.to_string());
                 return Err(Error::Argument(format!(
                     "the PLC names only its key family {family}; pass one of its public keys as the SessionKey \
                      fingerprint: {}",

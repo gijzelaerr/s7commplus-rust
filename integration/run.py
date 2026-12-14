@@ -83,6 +83,19 @@ class SessionKeyServer(S7CommPlusServer):
         )
 
 
+class FamilyOnlyServer(SessionKeyServer):
+    """Names only its key family in the CreateObject reply, as some PLCs do, while it
+    still checks the SecurityKey against its full fingerprint."""
+
+    def _handle_create_object(self, seq_num: int, request_data: bytes) -> bytes:
+        full = self._public_key_fingerprint
+        self._public_key_fingerprint = full[:2] if full else full
+        try:
+            return super()._handle_create_object(seq_num, request_data)
+        finally:
+            self._public_key_fingerprint = full
+
+
 def give_python_client_key2() -> None:
     """The Python client builds its blob with KEY2, so it derives the emulator's key."""
     original = authenticator.RealPlcAuthenticator.__init__
@@ -165,11 +178,13 @@ def certificate(directory: str) -> tuple[str, str, str]:
 def emulator(
     tls: tuple[str, str] | None = None,
     fingerprint: str | None = None,
+    family_only: bool = False,
     **options: object,
 ) -> Iterator[S7CommPlusServer]:
     version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
     if fingerprint is not None:
-        server: S7CommPlusServer = SessionKeyServer(
+        server_class = FamilyOnlyServer if family_only else SessionKeyServer
+        server: S7CommPlusServer = server_class(
             public_key_fingerprint=fingerprint,
             session_challenge=CHALLENGE,
             session_key=SESSION_KEY,
@@ -503,6 +518,48 @@ def sessionkey_checks() -> None:
                 )
 
 
+def family_only_checks() -> None:
+    """A PLC that names only its key family: the client tries the family's bundled keys,
+    one session each, until the PLC accepts one (the third of family 01 here)."""
+    key2 = ("--test-key2", KEY2.hex())
+    with emulator(fingerprint="01:BD426B091F08731A", family_only=True) as server:
+        info = cli(server.port, "info", flags=key2)
+        expect(
+            info.returncode == 0 and "session-key 01:BD426B091F08731A" in info.stdout,
+            f"family-only key id: the client finds the accepted key: {info.stdout!r} {info.stderr!r}",
+        )
+        named = cli(
+            server.port,
+            "read",
+            "1",
+            "2",
+            "4",
+            flags=key2 + ("--session-key-fingerprint", "01:BD426B091F08731A"),
+        )
+        expect(
+            named.returncode == 0 and named.stdout.strip() == "02030405",
+            f"family-only key id: a named key connects at once: {named.stdout!r} {named.stderr!r}",
+        )
+        wrong = cli(
+            server.port,
+            "info",
+            flags=key2 + ("--session-key-fingerprint", "01:A95850575DF7B3DE"),
+        )
+        expect(
+            wrong.returncode != 0 and "refused the SecurityKey" in wrong.stderr,
+            f"family-only key id: a named key the PLC refuses fails: {wrong.stderr.strip()!r}",
+        )
+        other_family = cli(
+            server.port,
+            "info",
+            flags=key2 + ("--session-key-fingerprint", "00:0448ACCBD5A0BFD2"),
+        )
+        expect(
+            other_family.returncode != 0 and "does not belong" in other_family.stderr,
+            f"family-only key id: a key of another family is refused: {other_family.stderr.strip()!r}",
+        )
+
+
 def main() -> None:
     if not CLI.exists():
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
@@ -510,6 +567,7 @@ def main() -> None:
     subscription_checks("plain V1", None, ())
 
     sessionkey_checks()
+    family_only_checks()
     for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
         subscription_checks(
             f"SessionKey family {fingerprint[:2]}",

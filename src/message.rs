@@ -601,10 +601,12 @@ pub fn decode_create_object_reply(payload: &[u8]) -> Result<CreateObjectReply, D
                 Value::Scalar(PValue::WString(text)),
             ) => {
                 if let Ok(text) = core::str::from_utf8(text) {
-                    if reply.fingerprint.is_none()
-                        && text.chars().count() == 19
-                        && text.chars().nth(2) == Some(':')
-                    {
+                    // A full key id `FF:HHHHHHHHHHHHHHHH`, or only the key family `FF`, as
+                    // older PLCs advertise it (s7commplus `parse_family_identifier`).
+                    let full = text.chars().count() == 19 && text.chars().nth(2) == Some(':');
+                    let family_only =
+                        text.len() == 2 && text.bytes().all(|b| b.is_ascii_hexdigit());
+                    if reply.fingerprint.is_none() && (full || family_only) {
                         reply.fingerprint = Some(String::from(text));
                     }
                 }

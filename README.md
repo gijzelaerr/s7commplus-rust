@@ -21,11 +21,10 @@ chains real firmware uses), the S7-1500 session activation and the V1 password
 legitimation; its cryptography matches s7commplus's known answers and its requests
 s7commplus's bytes. It is tested against the s7commplus emulator only, not yet on a
 real PLC; the emulator serves data subscriptions but not alarms, whose requests are
-pinned byte for byte to what s7commplus sends. It renews the session key
+pinned byte for byte to what s7commplus sends. A PLC that names only its key family gets the family's bundled
+public keys in turn, one session each, until it accepts one. It renews the session key
 every 25 minutes, before the next request (`session_key_renewal`). Missing: family 03
-(PLCSIM), probing the bundled
-keys of a PLC that names only its key family (pass `session_key_fingerprint`
-instead), the async client.
+(PLCSIM), the async client.
 The TLS stack is rustls: it offers only TLS 1.3/1.2 AEAD suites with X25519 and always
 sends Extended Master Secret, which no real PLC has been checked against yet.
 

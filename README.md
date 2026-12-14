@@ -11,11 +11,14 @@ subscription and alarm notifications. The blocking client (feature `std`, on by
 default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, feature
 `tls`), legitimates with a password (legacy SHA-1 and the new AES/OMS exchange), and
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
-data blocks and reads type information. It is tested against the s7commplus emulator
-only, not yet on a real PLC. The V1 SessionKey cryptography for key families 00 and 01
-(`session_key`: the SecurityKey blob, the session key and the legitimation answer)
-matches s7commplus's known answers but is not wired into the client yet. Missing: the
-SessionKey handshake itself, family 03 (PLCSIM), subscriptions and alarms, the async client.
+data blocks and reads type information. Data subscriptions route notifications to
+bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
+notifications (with texts and associated values) and `read_alarms` follow
+s7commplus. It is tested against the s7commplus emulator only, not yet on a real
+PLC; the emulator serves data subscriptions but not alarms, whose requests are
+pinned byte for byte to what s7commplus sends. The V1 SessionKey cryptography for key families 00 and 01
+(`session_key`) matches s7commplus's known answers but is not wired into the client
+yet. Missing: the SessionKey handshake itself, family 03 (PLCSIM), the async client.
 The TLS stack is rustls: it offers only TLS 1.3/1.2 AEAD suites with X25519 and always
 sends Extended Master Secret, which no real PLC has been checked against yet.
 
@@ -33,7 +36,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 
@@ -56,7 +59,8 @@ python lean-s7commplus/integration/conformance.py check-oracle --kinds "$(cat CO
 `integration/run.py` runs the CLI against the Python
 [s7commplus](https://github.com/gijzelaerr/s7commplus) emulator at the commit in
 `S7COMMPLUS_PIN` (plain V1, fragmented replies, TLS with pin and CA, both legitimation
-modes) and reads every write back through the Python client.
+modes, data subscriptions past their credit limit) and reads every write back through
+the Python client.
 
 A scheduled workflow opens a pull request when the corpus changes. A fix for a bug
 starts as a corpus case in lean-s7commplus, so it fails here, in the other ports and in

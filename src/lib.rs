@@ -21,6 +21,7 @@ pub mod notification;
 pub mod pvalue;
 #[cfg(feature = "std")]
 pub mod session_key;
+pub mod subscription;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "std")]

@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod alarm;
+pub mod browse;
 #[cfg(feature = "std")]
 pub mod client;
 #[cfg(feature = "std")]

@@ -374,6 +374,54 @@ def subscription_checks(
         )
 
 
+def browse_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """`tags` lists what the Python client's browse() lists, field for field."""
+    with emulator(tls) as server:
+        server.register_db(
+            3,
+            {
+                "speed": ("Real", 0),
+                "count": ("Int", 4),
+                "running": ("Bool", 6, 3),
+                "total": ("DInt", 8),
+                "flags": ("Word", 12),
+                "energy": ("LReal", 16),
+            },
+        )
+        rust = cli(server.port, "tags", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            tags = client.browse()
+        finally:
+            client.disconnect()
+        expected = [
+            "\t".join(
+                str(v)
+                for v in (
+                    t["name"],
+                    t["access_sequence"],
+                    t["data_type"],
+                    t["opt_address"],
+                    t["opt_bitoffset"],
+                    t["nonopt_address"],
+                    t["nonopt_bitoffset"],
+                    t["symbol_crc"],
+                    ",".join(f"{lo}:{n}" for lo, n in t["array_dimensions"]) or "-",
+                    t["string_length"],
+                )
+            )
+            for t in tags
+        ]
+        expect(
+            rust.returncode == 0
+            and rust.stdout.splitlines() == expected
+            and len(expected) >= 6,
+            f"{label}: tags match Python browse(): {rust.stdout.splitlines()} {expected} {rust.stderr!r}",
+        )
+
+
 def device_checks(
     label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
 ) -> None:
@@ -440,11 +488,13 @@ def main() -> None:
     plain_checks()
     subscription_checks("plain V1", None, ())
     device_checks("plain V1", None, (), None)
+    browse_checks("plain V1", None, (), None)
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)
         subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

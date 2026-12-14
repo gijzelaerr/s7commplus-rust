@@ -304,6 +304,34 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 println!("{name} {}", value.as_deref().unwrap_or("-"));
             }
         }
+        ("tags", []) => {
+            for tag in client.browse().map_err(e)? {
+                let dims: Vec<String> = tag
+                    .array_dimensions
+                    .iter()
+                    .map(|(lower, count)| format!("{lower}:{count}"))
+                    .collect();
+                let kind = s7commplus::browse::softdatatype_name(tag.softdatatype)
+                    .map_or_else(|| tag.softdatatype.to_string(), str::to_string);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    tag.name,
+                    tag.access_sequence,
+                    kind,
+                    tag.opt_address,
+                    tag.opt_bitoffset,
+                    tag.nonopt_address,
+                    tag.nonopt_bitoffset,
+                    tag.symbol_crc,
+                    if dims.is_empty() {
+                        "-".to_string()
+                    } else {
+                        dims.join(",")
+                    },
+                    tag.string_length
+                );
+            }
+        }
         ("alarms", []) => {
             for alarm in client.read_alarms(None).map_err(e)? {
                 println!("{} {:?} {}", alarm.cpu_alarm_id, alarm.state, alarm.name);

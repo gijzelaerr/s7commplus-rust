@@ -5,6 +5,7 @@
 //! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
 //! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
+use crate::browse::{self, VarInfo};
 use crate::cursor::Cursor;
 use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
@@ -17,7 +18,6 @@ use crate::subscription::{
 };
 use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
-use crate::typeinfo::VartypeElement;
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -922,7 +922,7 @@ impl Client {
         let trees = self.explore(ids::TYPE_INFO_CONTAINER, &[])?;
         let mut out = Vec::new();
         for items in &trees {
-            collect_type_objects(items, &mut out);
+            browse::collect_type_objects(items, &mut out);
         }
         Ok(out)
     }
@@ -953,17 +953,7 @@ impl Drop for Client {
     }
 }
 
-/// A type object of the type-information container.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TypeObject {
-    pub relation_id: u32,
-    pub vartypes: Vec<VartypeElement>,
-    pub names: Vec<String>,
-}
-
-fn name_text(name: &[u8]) -> String {
-    String::from_utf8_lossy(name).into_owned()
-}
+pub use crate::browse::TypeObject;
 
 /// A block name: UTF-16BE when it contains a zero byte (the emulator), one byte per
 /// character otherwise (an S7-1500), as s7commplus decides.
@@ -1030,34 +1020,53 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
     }
 }
 
-fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
-    let mut stack: Vec<TypeObject> = Vec::new();
-    for item in items {
-        match item {
-            Item::ObjectStart { relation_id, .. } => stack.push(TypeObject {
-                relation_id: *relation_id,
-                vartypes: Vec::new(),
-                names: Vec::new(),
-            }),
-            Item::Vartypes(list) => {
-                if let Some(top) = stack.last_mut() {
-                    top.vartypes = list.elements().cloned().collect();
-                }
+/// Symbolic browse.
+impl Client {
+    /// The type-info RID of a data block, from a read of its LID 1; `None` when the
+    /// block has no readable value (a load-memory-only DB).
+    fn type_info_rid(&mut self, block_rid: u32) -> Result<Option<u32>> {
+        match self.read_symbolic(block_rid, &[1]) {
+            Ok(value) => {
+                let raw = value.raw_bytes();
+                Ok((raw.len() >= 4).then(|| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
             }
-            Item::Varnames(list) => {
-                if let Some(top) = stack.last_mut() {
-                    top.names = list.elements().map(|n| name_text(n)).collect();
-                }
-            }
-            Item::ObjectEnd => {
-                if let Some(top) = stack.pop() {
-                    if !top.vartypes.is_empty() {
-                        out.push(top);
-                    }
-                }
-            }
-            _ => {}
+            Err(
+                e @ (Error::Io(_)
+                | Error::Timeout
+                | Error::NotConnected
+                | Error::Protocol(_)
+                | Error::Tls(_)),
+            ) => Err(e),
+            Err(_) => Ok(None),
         }
+    }
+
+    /// Every readable tag of the data blocks and process areas: name, access sequence,
+    /// software datatype and offsets (s7commplus `browse()`).
+    pub fn browse(&mut self) -> Result<Vec<VarInfo>> {
+        let mut roots = Vec::new();
+        for block in self.list_datablocks()? {
+            if block.number == 0 || block.relation_id == 0 {
+                continue;
+            }
+            match self.type_info_rid(block.relation_id)? {
+                Some(rid) if rid != 0 => roots.push(browse::Root {
+                    name: block.name,
+                    access_id: block.relation_id,
+                    type_info_rid: rid,
+                }),
+                _ => {}
+            }
+        }
+        for (name, access_id, type_info_rid) in browse::PROCESS_AREAS {
+            roots.push(browse::Root {
+                name: name.into(),
+                access_id,
+                type_info_rid,
+            });
+        }
+        let objects = self.type_information()?;
+        Ok(browse::build(&roots, &objects))
     }
 }
 

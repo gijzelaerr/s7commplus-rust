@@ -415,6 +415,19 @@ def browse_checks(
             )
             for t in tags
         ]
+        objects = cli(server.port, "objects", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            python_objects = [
+                f"{o.rid:#010x} {o.class_id} {'-' if o.number is None else o.number} {o.language or '-'} {o.name}"
+                for o in client.program_objects()
+            ]
+        finally:
+            client.disconnect()
+        expect(
+            objects.returncode == 0 and objects.stdout.splitlines() == python_objects,
+            f"{label}: objects match Python program_objects(): {objects.stdout!r} {python_objects} {objects.stderr!r}",
+        )
         expect(
             rust.returncode == 0
             and rust.stdout.splitlines() == expected

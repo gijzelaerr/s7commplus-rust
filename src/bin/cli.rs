@@ -23,6 +23,7 @@
 //!   get NAME...                   `NAME=VALUE` per tag, struct or array
 //!   set NAME VALUE                writes a tag from its text form (bool, number,
 //!                                 text, YYYY-MM-DD, or a time in its own unit)
+//!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
 //!                                 sequences (`8A0E0001.2`), one line each:
@@ -356,6 +357,19 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             }
             let tags = client.refresh_tag_catalog().map_err(e)?.len();
             println!("changed {} {tags}", checks.join(" "));
+        }
+        ("objects", []) => {
+            for o in client.program_objects().map_err(e)? {
+                println!(
+                    "{:#010x} {} {} {} {}",
+                    o.rid,
+                    o.class_id,
+                    o.number()
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    o.language.as_deref().unwrap_or("-"),
+                    o.name
+                );
+            }
         }
         ("cpu-state", []) => {
             let state = client.get_cpu_state().map_err(e)?;

@@ -12,6 +12,7 @@ use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
+use crate::program::{self, ProgramObject};
 use crate::pvalue::{datatype, PValue};
 use crate::subscription::{
     self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
@@ -942,6 +943,16 @@ impl Client {
         Ok(out)
     }
 
+    /// Every object of the PLC program: blocks, UDTs and the objects that contain them,
+    /// children before their parent. Sends the EXPLORE of `list_datablocks`.
+    pub fn program_objects(&mut self) -> Result<Vec<ProgramObject>> {
+        let trees = self.explore(
+            ids::THE_PLC_PROGRAM,
+            &[ids::OBJECT_VARIABLE_TYPE_NAME, ids::BLOCK_NUMBER],
+        )?;
+        Ok(program::program_objects(&trees))
+    }
+
     /// The type objects of the type-information container: relation id, vartypes and
     /// names of their members.
     pub fn type_information(&mut self) -> Result<Vec<TypeObject>> {
@@ -983,19 +994,6 @@ pub use crate::browse::TypeObject;
 
 /// A block name: UTF-16BE when it contains a zero byte (the emulator), one byte per
 /// character otherwise (an S7-1500), as s7commplus decides.
-fn block_name(raw: &[u8]) -> String {
-    let text = if raw.contains(&0) {
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        raw.iter().map(|&b| char::from(b)).collect()
-    };
-    text.trim_end_matches('\0').to_string()
-}
-
 fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
     // (depth of the block, relation id, name, number)
     let mut current: Option<(usize, u32, String, u32)> = None;
@@ -1017,7 +1015,7 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
                     if *level == depth {
                         match (*id, value) {
                             (ids::OBJECT_VARIABLE_TYPE_NAME, PValue::WString(text)) => {
-                                *name = block_name(text)
+                                *name = crate::program::object_name(text)
                             }
                             (ids::BLOCK_NUMBER, PValue::UDInt(n)) => *number = *n,
                             // a CPU 1512SP F-1 PN FW V2.6 sends the number as a UINT

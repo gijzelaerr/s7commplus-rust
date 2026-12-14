@@ -21,6 +21,7 @@ pub mod error;
 pub mod legitimation;
 pub mod message;
 pub mod notification;
+pub mod program;
 pub mod pvalue;
 pub mod subscription;
 #[cfg(feature = "tls")]

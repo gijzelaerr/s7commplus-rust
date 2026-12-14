@@ -14,6 +14,7 @@ pub mod browse;
 pub mod catalog;
 #[cfg(feature = "std")]
 pub mod client;
+pub mod comments;
 #[cfg(feature = "std")]
 pub mod crypto;
 pub mod cursor;

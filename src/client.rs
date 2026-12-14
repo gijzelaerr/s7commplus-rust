@@ -959,6 +959,27 @@ impl Client {
         }
     }
 
+    /// The comments typed in TIA Portal for every data block and process area, keyed by
+    /// the names [`Client::browse`] returns. One EXPLORE of the program gives the name,
+    /// interface and comments of every block; an object whose documents are corrupt is
+    /// skipped. `max_comments` caps the names over every block and copy of a block, and
+    /// `max_depth` the levels of blocks typed with blocks (s7commplus uses 1 000 000 and
+    /// 64). The documents are compressed against preset dictionaries, so without the
+    /// `zlib-dicts` feature this finds none. Experimental: s7commplus verified it on
+    /// S7-1200 and S7-1500 V2 TLS sessions only.
+    pub fn get_comments(
+        &mut self,
+        max_comments: usize,
+        max_depth: usize,
+    ) -> Result<crate::comments::Comments> {
+        let trees = self.explore(ids::THE_PLC_PROGRAM, &crate::comments::ATTRIBUTES)?;
+        let mut collector = crate::comments::CommentCollector::new();
+        collector.add(&trees);
+        collector
+            .resolve(max_comments, max_depth)
+            .map_err(|e| Error::Protocol(e.to_string()))
+    }
+
     /// The data blocks of the PLC program.
     pub fn list_datablocks(&mut self) -> Result<Vec<DataBlock>> {
         let trees = self.explore(

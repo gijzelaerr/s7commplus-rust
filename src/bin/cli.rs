@@ -26,6 +26,7 @@
 //!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
 //!                                 dictionaries need the zlib-dicts feature)
 //!   block-props DB|FB|FC|OB NAME|NUMBER
+//!   comments [NAME...]          TIA comments; each NAME through Comments::find
 //!                                 one `field value` line per block property
 //!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
 //!   types                         relation id and member names of each type object
@@ -370,6 +371,27 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             match client.explore_xml(number(rid)?, &attributes).map_err(e)? {
                 Some(text) => println!("{text}"),
                 None => return Err("no zlib stream in the reply".into()),
+            }
+        }
+        ("comments", names) => {
+            let comments = client.get_comments(1_000_000, 64).map_err(e)?;
+            println!("languages {}", comments.languages_present.join(","));
+            for (name, _) in comments.iter() {
+                println!("{name}\t{}", comments.get(name).unwrap_or_default());
+            }
+            for name in names {
+                let languages = comments.languages(name);
+                let languages: Vec<String> =
+                    languages.iter().map(|(l, t)| format!("{l}={t}")).collect();
+                println!(
+                    "find {name}\t{}\t{}",
+                    comments.find(name, None).unwrap_or_else(|| "-".into()),
+                    if languages.is_empty() {
+                        "-".into()
+                    } else {
+                        languages.join(";")
+                    }
+                );
             }
         }
         ("block-props", [kind, block]) => {

@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import comment_documents
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -372,6 +373,53 @@ def subscription_checks(
         expect(
             later[-1].endswith("1=000b") and process.returncode == 0,
             f"{label} subscription: changes past the credit limit, then the delete: {later!r} {stderr.strip()!r}",
+        )
+
+
+def comment_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """`comments` resolves what the Python client's get_comments() resolves."""
+    docs = comment_documents
+    with emulator(tls) as server:
+        for number in (2, 3):
+            server.register_raw_db(number, bytearray(16))
+        for rid, class_id, name in docs.PROGRAM_OBJECTS:
+            server.register_program_object(rid, class_id, name)
+        for rid, documents in docs.DOCUMENTS.items():
+            for dictionary, xml in documents:
+                server.add_explore_document(
+                    rid, docs.ATTRIBUTE[dictionary], dictionary, xml
+                )
+        lookups = [
+            "DB1.level",
+            "DB1.motor.speed",
+            "DB3.speed",
+            "DB1.limits[2]",
+            "IArea.Drive.speed",
+            "DB1.nothing",
+        ]
+        rust = cli(server.port, "comments", *lookups, flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            comments = client.get_comments()
+        finally:
+            client.disconnect()
+        expected = [f"languages {','.join(comments.languages_present)}"]
+        expected += [f"{name}\t{comments[name]}" for name in comments]
+        for name in lookups:
+            languages = (
+                ";".join(
+                    f"{lang}={text}" for lang, text in comments.languages(name).items()
+                )
+                or "-"
+            )
+            expected.append(f"find {name}\t{comments.find(name) or '-'}\t{languages}")
+        expect(
+            rust.returncode == 0
+            and rust.stdout.splitlines() == expected
+            and len(comments) == 11,
+            f"{label}: comments match Python get_comments(): {rust.stdout!r} {expected} {rust.stderr!r}",
         )
 
 
@@ -735,6 +783,7 @@ def main() -> None:
     subscription_checks("plain V1", None, ())
     device_checks("plain V1", None, (), None)
     browse_checks("plain V1", None, (), None)
+    comment_checks("plain V1", None, (), None)
     tag_checks("plain V1", None, (), None)
     reconnect_checks("plain V1", None, ())
     with tempfile.TemporaryDirectory() as directory:
@@ -743,6 +792,7 @@ def main() -> None:
         subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        comment_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         tag_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         reconnect_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
     if failures:

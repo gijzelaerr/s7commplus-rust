@@ -277,6 +277,14 @@ impl TlsChannel {
     }
 
     /// Receives the next piece of application data.
+    /// Whether decrypted bytes are waiting to be read.
+    pub fn has_plaintext(&mut self) -> bool {
+        self.connection
+            .process_new_packets()
+            .map(|state| state.plaintext_bytes_to_read() > 0)
+            .unwrap_or(false)
+    }
+
     pub fn receive(&mut self, iso: &mut IsoConnection) -> Result<Vec<u8>> {
         loop {
             let mut buffer = vec![0u8; 65536];

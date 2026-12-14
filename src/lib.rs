@@ -19,6 +19,7 @@ pub mod legitimation;
 pub mod message;
 pub mod notification;
 pub mod pvalue;
+pub mod subscription;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "std")]

@@ -1,0 +1,16 @@
+[package]
+name = "s7commplus"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Unofficial S7CommPlus client, checked against the lean-s7commplus conformance corpus"
+repository = "https://github.com/gijzelaerr/s7commplus-rust"
+publish = false
+
+[lib]
+name = "s7commplus"
+
+[[bin]]
+name = "s7commplus-decode-oracle"
+path = "src/bin/decode_oracle.rs"

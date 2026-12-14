@@ -15,6 +15,14 @@
 //!   write-area I|Q|M START HEX
 //!   read-lids AREA LID...         `0xDATATYPE HEX` of the value
 //!   browse                        `NUMBER NAME` per data block
+//!   tags                          one tab-separated line per browsed tag: name, access
+//!                                 sequence, datatype, offsets, symbol CRC, array
+//!                                 dimensions (`LOWER:COUNT,...` or `-`), string length
+//!   read-tag NAME                 the tag's raw bytes as hex
+//!   write-tag NAME HEX
+//!   get NAME...                   `NAME=VALUE` per tag, struct or array
+//!   set NAME VALUE                writes a tag from its text form (bool, number,
+//!                                 text, YYYY-MM-DD, or a time in its own unit)
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
 //!                                 sequences (`8A0E0001.2`), one line each:
@@ -31,6 +39,7 @@ use s7commplus::device::OperatingStateRequest;
 use s7commplus::message::ids;
 use s7commplus::subscription::{SubscriptionItem, SubscriptionSettings};
 use s7commplus::tree::Value;
+use s7commplus::values::{self, TagValue};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -55,6 +64,33 @@ fn number<T: TryFrom<u64>>(text: &str) -> Result<T, String> {
     }
     .map_err(|e| format!("{text:?}: {e}"))?;
     T::try_from(value).map_err(|_| format!("{text:?} out of range"))
+}
+
+/// A command-line value for a tag of this software datatype.
+fn tag_value(softdatatype: u8, text: &str) -> Result<TagValue, String> {
+    use s7commplus::browse::softdatatype as sdt;
+    let bad = |e: &dyn std::fmt::Display| format!("{text:?}: {e}");
+    Ok(match softdatatype {
+        sdt::BOOL | sdt::BBOOL => TagValue::Bool(match text {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(format!("{text:?} is not a bool")),
+        }),
+        sdt::REAL | sdt::LREAL => TagValue::Float(text.parse().map_err(|e| bad(&e))?),
+        sdt::CHAR | sdt::WCHAR | sdt::STRING | sdt::WSTRING => TagValue::String(text.to_string()),
+        sdt::DATE => {
+            let parts: Vec<&str> = text.split('-').collect();
+            let [year, month, day] = parts[..] else {
+                return Err(format!("{text:?} is not YYYY-MM-DD"));
+            };
+            TagValue::Date(values::Date {
+                year: year.parse().map_err(|e| bad(&e))?,
+                month: month.parse().map_err(|e| bad(&e))?,
+                day: day.parse().map_err(|e| bad(&e))?,
+            })
+        }
+        _ => TagValue::Int(text.parse().map_err(|e| bad(&e))?),
+    })
 }
 
 fn area(text: &str) -> Result<u32, String> {
@@ -283,6 +319,19 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 number(value)?
             };
             client.set_plc_time_ns(ns).map_err(e)?;
+        }
+        ("read-tag", [name]) => println!("{}", hex(&client.read_tag(name).map_err(e)?)),
+        ("write-tag", [name, data]) => client.write_tag(name, &parse_hex(data)?).map_err(e)?,
+        ("get", names) if !names.is_empty() => {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            for (name, value) in names.iter().zip(client.read_values(&names).map_err(e)?) {
+                println!("{name}={value}");
+            }
+        }
+        ("set", [name, text]) => {
+            let tag = client.resolve_tag(name).map_err(e)?;
+            let value = tag_value(tag.softdatatype, text)?;
+            client.write_value(name, &value).map_err(e)?;
         }
         ("identify", []) => {
             let id = client.read_identification().map_err(e)?;

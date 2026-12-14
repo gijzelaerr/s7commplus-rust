@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod alarm;
 pub mod browse;
+pub mod catalog;
 #[cfg(feature = "std")]
 pub mod client;
 #[cfg(feature = "std")]
@@ -28,6 +29,7 @@ pub mod tls;
 pub mod transport;
 pub mod tree;
 pub mod typeinfo;
+pub mod values;
 pub mod vlq;
 
 #[cfg(feature = "std")]

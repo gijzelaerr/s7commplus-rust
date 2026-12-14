@@ -6,6 +6,7 @@
 //! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
 use crate::browse::{self, VarInfo};
+use crate::catalog::{SymbolCatalog, SymbolicTag};
 use crate::cursor::Cursor;
 use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
@@ -18,6 +19,7 @@ use crate::subscription::{
 };
 use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
+use crate::values::{self, TagValue};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +121,8 @@ pub struct Client {
     alarm_frames: VecDeque<Vec<u8>>,
     change_counter: u8,
     relation_id: u32,
+    /// The browsed tags `read_tag` and the other name-based operations resolve in.
+    tag_catalog: Option<SymbolCatalog>,
     /// Most items per multi-item request.
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
@@ -198,6 +202,7 @@ impl Client {
             alarm_subscriptions: BTreeSet::new(),
             retired_alarm_subscriptions: BTreeSet::new(),
             alarm_frames: VecDeque::new(),
+            tag_catalog: None,
             change_counter: 1,
             relation_id: subscription::FIRST_RELATION_ID,
             max_items_per_request: options.max_items_per_request,
@@ -1067,6 +1072,210 @@ impl Client {
         }
         let objects = self.type_information()?;
         Ok(browse::build(&roots, &objects))
+    }
+}
+
+/// Typed access to browsed tags by name.
+///
+/// The names are those of [`Client::browse`]; the catalog is browsed on first use and
+/// kept until [`Client::refresh_tag_catalog`]. Requests carry symbol CRC 0 (no layout
+/// check), so after a program download refresh the catalog before writing.
+impl Client {
+    /// Browses the PLC again and replaces the tag catalog.
+    pub fn refresh_tag_catalog(&mut self) -> Result<&SymbolCatalog> {
+        let variables = self.browse()?;
+        let catalog = SymbolCatalog::from_browse(&variables).map_err(Error::Protocol)?;
+        Ok(self.tag_catalog.insert(catalog))
+    }
+
+    /// Forgets the tag catalog; the next name lookup browses again.
+    pub fn invalidate_tag_catalog(&mut self) {
+        self.tag_catalog = None;
+    }
+
+    fn catalog(&mut self) -> Result<&SymbolCatalog> {
+        if self
+            .tag_catalog
+            .as_ref()
+            .map_or(true, SymbolCatalog::is_empty)
+        {
+            self.refresh_tag_catalog()?;
+        }
+        Ok(self.tag_catalog.as_ref().expect("catalog was just browsed"))
+    }
+
+    /// The browsed tag named `name`.
+    pub fn resolve_tag(&mut self, name: &str) -> Result<SymbolicTag> {
+        self.catalog()?
+            .resolve(name)
+            .cloned()
+            .ok_or_else(|| Error::Argument(format!("Unknown symbolic tag: {name:?}")))
+    }
+
+    /// Reads tags by name: one result per name, in order, its raw bytes or the PLC's
+    /// error. A batch over the request limits is split over several requests.
+    pub fn read_tags(&mut self, names: &[&str]) -> Result<Vec<std::result::Result<Vec<u8>, u64>>> {
+        let tags = names
+            .iter()
+            .map(|name| self.resolve_tag(name))
+            .collect::<Result<Vec<_>>>()?;
+        let addresses: Vec<ItemAddress> = tags.iter().map(SymbolicTag::address).collect();
+        Ok(self
+            .read_multi(&addresses)?
+            .into_iter()
+            .map(|r| r.map(|v| v.raw_bytes()))
+            .collect())
+    }
+
+    /// Reads one tag's raw bytes by name.
+    pub fn read_tag(&mut self, name: &str) -> Result<Vec<u8>> {
+        match self.read_tags(&[name])?.pop() {
+            Some(Ok(raw)) => Ok(raw),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("read returned no result".into())),
+        }
+    }
+
+    /// Writes tags by name: one result per item, `Ok` or the PLC's error. Each value is
+    /// the tag's raw big-endian bytes in the layout [`Client::read_tags`] returns
+    /// ([`SymbolicTag::encode_value`] builds them). A batch over the request limits is
+    /// split over several requests and is not atomic. Writes are never retried.
+    pub fn write_tags(
+        &mut self,
+        items: &[(&str, &[u8])],
+    ) -> Result<Vec<std::result::Result<(), u64>>> {
+        let mut writes = Vec::with_capacity(items.len());
+        for (name, raw) in items {
+            let tag = self.resolve_tag(name)?;
+            let value = tag
+                .write_value(raw)
+                .map_err(|e| Error::Argument(format!("{name:?}: {e}")))?;
+            writes.push((tag.address(), value));
+        }
+        self.write_multi(&writes)
+    }
+
+    /// Writes one tag's raw bytes by name.
+    pub fn write_tag(&mut self, name: &str, raw: &[u8]) -> Result<()> {
+        match self.write_tags(&[(name, raw)])?.pop() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("write returned no result".into())),
+        }
+    }
+
+    /// Each name's leaf tags, and whether the name is a leaf itself.
+    fn value_plans(&mut self, names: &[&str]) -> Result<Vec<(String, bool, Vec<SymbolicTag>)>> {
+        let catalog = self.catalog()?;
+        names
+            .iter()
+            .map(|name| {
+                if let Some(tag) = catalog.resolve(name) {
+                    return Ok((name.to_string(), true, vec![tag.clone()]));
+                }
+                let members: Vec<SymbolicTag> =
+                    catalog.members(name).into_iter().cloned().collect();
+                if members.is_empty() {
+                    return Err(Error::Argument(format!(
+                        "Unknown symbolic tag, struct or array: {name:?}"
+                    )));
+                }
+                Ok((name.to_string(), false, members))
+            })
+            .collect()
+    }
+
+    /// Reads a tag, struct or array by name as a [`TagValue`]: a leaf's decoded value, or
+    /// a [`TagValue::Struct`] or [`TagValue::Array`] built from all its leaves, read as
+    /// one batch. A DTL gives a [`TagValue::DateTime`].
+    pub fn read_value(&mut self, name: &str) -> Result<TagValue> {
+        Ok(self.read_values(&[name])?.remove(0))
+    }
+
+    /// Reads several tags, structs or arrays as one batch of leaves; see
+    /// [`Client::read_value`]. A leaf the PLC refuses fails the call ([`Error::Item`]).
+    pub fn read_values(&mut self, names: &[&str]) -> Result<Vec<TagValue>> {
+        let plans = self.value_plans(names)?;
+        let addresses: Vec<ItemAddress> = plans
+            .iter()
+            .flat_map(|(_, _, tags)| tags.iter().map(SymbolicTag::address))
+            .collect();
+        let mut results = self.read_multi(&addresses)?.into_iter();
+        let mut out = Vec::with_capacity(plans.len());
+        for (name, leaf, tags) in plans {
+            let mut leaves = Vec::with_capacity(tags.len());
+            for tag in tags {
+                match results.next() {
+                    Some(Ok(value)) => {
+                        let decoded = tag.decode_value(&value.raw_bytes());
+                        leaves.push((tag.name, decoded));
+                    }
+                    Some(Err(code)) => return Err(Error::Item(code)),
+                    None => return Err(Error::Protocol("read returned too few results".into())),
+                }
+            }
+            out.push(if leaf {
+                leaves.remove(0).1
+            } else {
+                values::assemble(&name, leaves).map_err(|e| Error::Protocol(e.to_string()))?
+            });
+        }
+        Ok(out)
+    }
+
+    /// Writes a [`TagValue`] to a tag, struct or array by name. Takes what
+    /// [`Client::read_value`] returns; a struct may give only some members, an array
+    /// must give every element. Every leaf is encoded before anything is sent; the
+    /// leaves then go as one batch, which is not atomic when split. Never retried.
+    pub fn write_value(&mut self, name: &str, value: &TagValue) -> Result<()> {
+        self.write_values(&[(name, value.clone())])
+    }
+
+    /// Writes several tags, structs or arrays as one batch of leaves; see
+    /// [`Client::write_value`]. A leaf the PLC refuses fails the call with its error
+    /// ([`Error::Item`]); the other leaves may have been written.
+    pub fn write_values(&mut self, items: &[(&str, TagValue)]) -> Result<()> {
+        let names: Vec<&str> = items.iter().map(|(n, _)| *n).collect();
+        let plans = self.value_plans(&names)?;
+        let mut writes: Vec<(String, ItemAddress, Value)> = Vec::new();
+        for ((name, leaf, tags), (_, value)) in plans.into_iter().zip(items) {
+            let leaf_values = if leaf {
+                vec![(name.clone(), value.clone())]
+            } else {
+                let leaf_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
+                values::split(&name, value, &leaf_names)
+                    .map_err(|e| Error::Argument(e.to_string()))?
+            };
+            if leaf_values.is_empty() {
+                return Err(Error::Argument(format!("Nothing to write for {name:?}")));
+            }
+            for (leaf_name, leaf_value) in leaf_values {
+                if writes.iter().any(|(n, _, _)| *n == leaf_name) {
+                    return Err(Error::Argument(format!("{leaf_name:?} is written twice")));
+                }
+                let tag = tags
+                    .iter()
+                    .find(|t| t.name == leaf_name)
+                    .expect("split returns only the given leaf names");
+                let raw = tag
+                    .encode_value(&leaf_value)
+                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
+                let pvalue = tag
+                    .write_value(&raw)
+                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
+                writes.push((leaf_name, tag.address(), pvalue));
+            }
+        }
+        let batch: Vec<(ItemAddress, Value)> = writes
+            .iter()
+            .map(|(_, a, v)| (a.clone(), v.clone()))
+            .collect();
+        let results = self.write_multi(&batch)?;
+        // The first refused leaf's error, as s7commplus raises from it.
+        match results.into_iter().find_map(|r| r.err()) {
+            Some(code) => Err(Error::Item(code)),
+            None => Ok(()),
+        }
     }
 }
 

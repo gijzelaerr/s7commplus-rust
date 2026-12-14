@@ -12,7 +12,9 @@ default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, fea
 `tls`), legitimates with a password (legacy SHA-1 and the new AES/OMS exchange), and
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
 data blocks, reads type information and browses the symbolic tags (`browse()`, the flat
-tag list s7commplus builds from the type-info container). Data subscriptions route notifications to
+tag list s7commplus builds from the type-info container), and reads and writes those
+tags by name as typed values (`read_value`/`write_value`, with structs, arrays and DTLs
+assembled from their leaves, and the raw `read_tag`/`write_tag`). Data subscriptions route notifications to
 bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
 notifications (with texts and associated values), `read_alarms`, the CPU operating
 state (read, STOP, RUN), the PLC clock and the I&M identification follow
@@ -37,7 +39,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|types|subscribe|alarms|cpu-state|stop|run|time|set-time|identify`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|types|subscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

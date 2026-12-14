@@ -54,6 +54,7 @@ def cli(
         [str(CLI), *flags, "127.0.0.1", str(port), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=60,
         check=False,
     )
@@ -422,6 +423,113 @@ def browse_checks(
         )
 
 
+TAG_VARIABLES = {
+    "b": ("Bool", 0, 2),
+    "by": ("Byte", 1),
+    "c": ("Char", 2),
+    "w": ("Word", 4),
+    "i": ("Int", 6),
+    "dw": ("DWord", 8),
+    "di": ("DInt", 12),
+    "r": ("Real", 16),
+    "lr": ("LReal", 20),
+    "us": ("USInt", 28),
+    "ui": ("UInt", 30),
+    "ud": ("UDInt", 32),
+    "si": ("SInt", 36),
+    "ul": ("ULInt", 40),
+    "li": ("LInt", 48),
+    "lw": ("LWord", 56),
+    "s": ("String", 64),
+    "ws": ("WString", 320),
+}
+
+
+def tag_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """Typed reads and writes by name, crossed with the Python client's read_values/write_values."""
+    written = {
+        "DB3.b": True,
+        "DB3.by": 200,
+        "DB3.c": "x",
+        "DB3.w": 0xBEEF,
+        "DB3.i": -1234,
+        "DB3.dw": 0xDEADBEEF,
+        "DB3.di": -100000,
+        "DB3.r": 1.5,
+        "DB3.lr": -2.25,
+        "DB3.us": 250,
+        "DB3.ui": 65000,
+        "DB3.ud": 4000000000,
+        "DB3.si": -100,
+        "DB3.ul": 2**63 + 5,
+        "DB3.li": -(2**62),
+        "DB3.lw": 0x0123456789ABCDEF,
+        "DB3.s": "hello",
+        "DB3.ws": "wörld €",
+    }
+    text = {True: "true", False: "false"}
+    with emulator(tls) as server:
+        server.register_db(3, TAG_VARIABLES, size=1024)
+        client = python_client(server.port, tls_ca)
+        try:
+            client.write_values(written)
+            got = cli(server.port, "get", *written, flags=flags)
+            expected = [
+                f"{n}={text.get(v, v) if isinstance(v, bool) else v}"
+                for n, v in written.items()
+            ]
+            expect(
+                got.returncode == 0 and got.stdout.splitlines() == expected,
+                f"{label}: get reads what Python wrote: {got.stdout!r} {got.stderr!r}",
+            )
+            whole = cli(server.port, "get", "DB3", flags=flags)
+            expect(
+                whole.returncode == 0
+                and whole.stdout.startswith("DB3={b: true, by: 200, c: x,")
+                and whole.stdout.rstrip().endswith("s: hello, ws: wörld €}"),
+                f"{label}: get of the whole DB as a struct: {whole.stdout!r} {whole.stderr!r}",
+            )
+            changes = {
+                "DB3.b": ("false", False),
+                "DB3.i": ("321", 321),
+                "DB3.r": ("-0.5", -0.5),
+                "DB3.c": ("Z", "Z"),
+                "DB3.ul": ("18446744073709551615", 2**64 - 1),
+                "DB3.s": ("bye", "bye"),
+                "DB3.ws": ("日本", "日本"),
+            }
+            failures = [
+                (name, result.stderr)
+                for name, (value, _) in changes.items()
+                if (
+                    result := cli(server.port, "set", name, value, flags=flags)
+                ).returncode
+                != 0
+            ]
+            read_back = client.read_values(list(changes))
+            expect(
+                not failures and read_back == [v for _, v in changes.values()],
+                f"{label}: set, read back by Python: {read_back} {failures}",
+            )
+            raw = cli(server.port, "read-tag", "DB3.di", flags=flags)
+            expect(
+                raw.stdout.strip() == "fffe7960",
+                f"{label}: read-tag gives the raw bytes: {raw.stdout!r} {raw.stderr!r}",
+            )
+            refused = cli(server.port, "set", "DB3.us", "256", flags=flags)
+            unknown = cli(server.port, "get", "DB3.nothing", flags=flags)
+            expect(
+                refused.returncode != 0
+                and unknown.returncode != 0
+                and client.read_value("DB3.us") == 250,
+                f"{label}: out-of-range and unknown names are refused: {refused.stderr!r} {unknown.stderr!r}",
+            )
+        finally:
+            client.disconnect()
+
+
 def device_checks(
     label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
 ) -> None:
@@ -483,18 +591,22 @@ def device_checks(
 
 
 def main() -> None:
+    # The tag checks print non-Latin text; a Windows pipe defaults to the ANSI code page.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # type: ignore[union-attr]
     if not CLI.exists():
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
     plain_checks()
     subscription_checks("plain V1", None, ())
     device_checks("plain V1", None, (), None)
     browse_checks("plain V1", None, (), None)
+    tag_checks("plain V1", None, (), None)
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)
         subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        tag_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

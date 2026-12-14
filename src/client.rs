@@ -10,10 +10,14 @@ use crate::error::{Error, Result};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
 use crate::pvalue::{datatype, PValue};
+use crate::subscription::{
+    self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
+    SubscriptionSettings,
+};
 use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
 use crate::typeinfo::VartypeElement;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tls")]
@@ -106,6 +110,14 @@ pub struct Client {
     request_timeout: Duration,
     /// Notifications that arrived while a reply was awaited.
     notifications: VecDeque<Vec<u8>>,
+    /// Data subscriptions and their queued notifications.
+    subscriptions: Registry,
+    alarm_subscriptions: BTreeSet<u32>,
+    retired_alarm_subscriptions: BTreeSet<u32>,
+    /// Alarm notifications met while waiting for a data notification.
+    alarm_frames: VecDeque<Vec<u8>>,
+    change_counter: u8,
+    relation_id: u32,
     /// Most items per multi-item request.
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
@@ -181,6 +193,12 @@ impl Client {
             oms_secret: None,
             request_timeout: options.request_timeout,
             notifications: VecDeque::new(),
+            subscriptions: Registry::default(),
+            alarm_subscriptions: BTreeSet::new(),
+            retired_alarm_subscriptions: BTreeSet::new(),
+            alarm_frames: VecDeque::new(),
+            change_counter: 1,
+            relation_id: subscription::FIRST_RELATION_ID,
             max_items_per_request: options.max_items_per_request,
             max_request_bytes: options.max_request_bytes,
             connected: false,
@@ -369,6 +387,37 @@ impl Client {
         }
     }
 
+    /// The application data of a received message, or `None` for a skippable
+    /// SystemEvent (`events` counts them; too many, or a fatal one, close the session).
+    fn application_data(
+        &mut self,
+        frame_version: u8,
+        mut data: Vec<u8>,
+        events: &mut usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if frame_version == version::SYSTEM_EVENT {
+            *events += 1;
+            if !system_event_skippable(&data) || *events > MAX_SYSTEM_EVENTS {
+                self.connected = false;
+                return Err(Error::Protocol(format!(
+                    "the PLC sent a SystemEvent: {}",
+                    hex(&data)
+                )));
+            }
+            return Ok(None);
+        }
+        if frame_version == version::V3 && !data.is_empty() {
+            // Without a SessionKey nothing verifies the V3 envelope, but the
+            // application data starts after it.
+            let skip = 1 + usize::from(data[0]);
+            if data.len() <= skip {
+                return Err(Error::Protocol("truncated V3 integrity envelope".into()));
+            }
+            data.drain(..skip);
+        }
+        Ok(Some(data))
+    }
+
     /// Receives the reply to the request with this function and sequence number,
     /// passing over skippable SystemEvents, queueing notifications and skipping stale
     /// replies.
@@ -376,27 +425,10 @@ impl Client {
         let mut events = 0;
         let mut stale = 0;
         loop {
-            let (frame_version, mut data) = self.receive_message()?;
-            if frame_version == version::SYSTEM_EVENT {
-                events += 1;
-                if !system_event_skippable(&data) || events > MAX_SYSTEM_EVENTS {
-                    self.connected = false;
-                    return Err(Error::Protocol(format!(
-                        "the PLC sent a SystemEvent: {}",
-                        hex(&data)
-                    )));
-                }
+            let (frame_version, data) = self.receive_message()?;
+            let Some(data) = self.application_data(frame_version, data, &mut events)? else {
                 continue;
-            }
-            if frame_version == version::V3 && !data.is_empty() {
-                // Without a SessionKey nothing verifies the V3 envelope, but the
-                // application data starts after it.
-                let skip = 1 + usize::from(data[0]);
-                if data.len() <= skip {
-                    return Err(Error::Protocol("truncated V3 integrity envelope".into()));
-                }
-                data.drain(..skip);
-            }
+            };
             if data.len() < 10 {
                 return Err(Error::Protocol("reply too short".into()));
             }
@@ -443,8 +475,30 @@ impl Client {
         if !self.connected {
             return Err(Error::NotConnected);
         }
-        let sequence = self.next_sequence();
         let flags = if flags_34(function) { 0x34 } else { 0x36 };
+        let sequence = self.send_request(function, payload, integrity_tail, flags)?;
+        let (_, data) = self.receive_reply(function, sequence)?;
+        let (header, payload) = message::split_response(&data)?;
+        if header.function == function::ERROR {
+            let value = message::return_value(payload).unwrap_or(0);
+            return Err(Error::ReturnValue {
+                what: "request (generic error reply)",
+                value,
+            });
+        }
+        Ok(payload.to_vec())
+    }
+
+    /// Numbers, frames and sends a request without waiting for its reply; returns
+    /// its sequence number.
+    fn send_request(
+        &mut self,
+        function: u16,
+        payload: &[u8],
+        integrity_tail: usize,
+        flags: u8,
+    ) -> Result<u16> {
+        let sequence = self.next_sequence();
         let mut request = message::request_header(function, sequence, self.session_id, flags);
         let mut integrity = Vec::new();
         let read = reads(function);
@@ -473,16 +527,7 @@ impl Client {
                 self.integrity_id_write = self.integrity_id_write.wrapping_add(1);
             }
         }
-        let (_, data) = self.receive_reply(function, sequence)?;
-        let (header, payload) = message::split_response(&data)?;
-        if header.function == function::ERROR {
-            let value = message::return_value(payload).unwrap_or(0);
-            return Err(Error::ReturnValue {
-                what: "request (generic error reply)",
-                value,
-            });
-        }
-        Ok(payload.to_vec())
+        Ok(sequence)
     }
 
     /// The session id.
@@ -1012,6 +1057,317 @@ fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
             }
             _ => {}
         }
+    }
+}
+
+fn argument(e: subscription::InvalidArgument) -> Error {
+    Error::Argument(e.0.into())
+}
+
+/// Subscriptions and alarms.
+impl Client {
+    fn message_waiting(&mut self) -> Result<bool> {
+        if matches!(message::assemble(&self.stream)?, Assembled::Complete { .. }) {
+            return Ok(true);
+        }
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &mut self.tls {
+            if tls.has_plaintext() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Receives the next notification message (from its opcode) within `timeout`:
+    /// queued ones first. [`Error::Timeout`] when none came; the session stays usable
+    /// unless a frame was cut off part-way.
+    pub fn receive_notification(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        if let Some(n) = self.notifications.pop_front() {
+            return Ok(n);
+        }
+        if !self.connected {
+            return Err(Error::NotConnected);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut events = 0;
+        loop {
+            if self.stream.is_empty() && !self.message_waiting()? {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || !self.iso.wait_readable(left, self.request_timeout)? {
+                    return Err(Error::Timeout);
+                }
+            }
+            let (frame_version, data) = self.receive_message()?;
+            let Some(data) = self.application_data(frame_version, data, &mut events)? else {
+                continue;
+            };
+            if data.first() == Some(&message::opcode::NOTIFICATION) {
+                return Ok(data);
+            }
+            // A late reply to an earlier request: nothing waits for it any more.
+        }
+    }
+
+    /// Request frame bytes beyond the payload: frame header and trailer, request
+    /// header, and the longest IntegrityId when the session sends one.
+    fn frame_overhead(&self) -> usize {
+        4 + 14 + if self.with_integrity_id { 5 } else { 0 } + 4
+    }
+
+    /// Creates a data subscription; the PLC sends the items' values now and on each
+    /// change. Returns the subscription id. The request must fit
+    /// `max_request_bytes`; [`Client::create_subscriptions`] splits larger sets.
+    pub fn create_subscription(
+        &mut self,
+        items: &[SubscriptionItem],
+        settings: SubscriptionSettings,
+    ) -> Result<u32> {
+        if self.subscription_container_id == 0 {
+            return Err(Error::Protocol(
+                "the PLC did not provide a subscription container".into(),
+            ));
+        }
+        let items = subscription::number_items(items).map_err(argument)?;
+        let (payload, tail) = subscription::subscription_request(
+            self.subscription_container_id,
+            &items,
+            settings.cycle_ms,
+            settings.credit_limit,
+            self.change_counter,
+            self.relation_id,
+        )
+        .map_err(argument)?;
+        let frame = payload.len() + self.frame_overhead();
+        if self.max_request_bytes > 0 && frame > self.max_request_bytes {
+            return Err(Error::Argument(format!(
+                "subscription request is {frame} bytes, over max_request_bytes={}; use create_subscriptions",
+                self.max_request_bytes
+            )));
+        }
+        let reply = self.request(function::CREATE_OBJECT, &payload, tail)?;
+        let (return_value, object_ids) = subscription::created_objects(&reply)?;
+        let Some(&id) = object_ids.first().filter(|_| return_value == 0) else {
+            return Err(Error::ReturnValue {
+                what: "subscription creation",
+                value: return_value,
+            });
+        };
+        let change_counter = self.change_counter;
+        self.change_counter = self.change_counter % 0xff + 1;
+        self.relation_id = self.relation_id.wrapping_add(1);
+        self.subscriptions
+            .register(id, items, change_counter, settings);
+        Ok(id)
+    }
+
+    /// Creates as many subscriptions as `items` needs to fit `max_request_bytes`, in
+    /// order, with the same settings. Items without a reference id get their 1-based
+    /// position in `items`.
+    pub fn create_subscriptions(
+        &mut self,
+        items: &[SubscriptionItem],
+        settings: SubscriptionSettings,
+    ) -> Result<Vec<u32>> {
+        let groups = subscription::plan_groups(
+            self.subscription_container_id,
+            items,
+            settings.cycle_ms,
+            settings.credit_limit,
+            self.max_request_bytes,
+            self.frame_overhead(),
+        )
+        .map_err(argument)?;
+        let mut created = Vec::new();
+        for group in groups {
+            created.push(self.create_subscription(&group, settings)?);
+        }
+        Ok(created)
+    }
+
+    /// Deletes one data subscription; the others keep delivering.
+    pub fn delete_subscription(&mut self, subscription_id: u32) -> Result<()> {
+        if !self.subscriptions.contains(subscription_id) {
+            return Err(Error::Argument(format!(
+                "unknown subscription {subscription_id:#x}"
+            )));
+        }
+        let payload = subscription::delete_object_payload(subscription_id, self.qualifier_form());
+        self.request(function::DELETE_OBJECT, &payload, 4)?;
+        self.subscriptions.unregister(subscription_id);
+        Ok(())
+    }
+
+    /// Replenishes a subscription's credits; the PLC does not answer.
+    fn send_credit(&mut self, subscription_id: u32, credit_limit: u8) -> Result<()> {
+        let payload = subscription::credit_payload(subscription_id, credit_limit);
+        self.send_request(function::SET_VARIABLE, &payload, 4, 0x74)?;
+        Ok(())
+    }
+
+    /// Routes a data notification; sends a credit update when one is due.
+    fn route(&mut self, message: &[u8]) -> Result<()> {
+        let Ok(notification) = parse_notification(message) else {
+            return Ok(()); // not a data notification this client can read
+        };
+        let (matched, credit) = self
+            .subscriptions
+            .route(SubscriptionNotification::from(&notification));
+        if let (true, Some(limit)) = (matched, credit) {
+            self.send_credit(notification.subscription_id, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for a data notification of `subscription_id` (any data
+    /// subscription when `None`). Alarm notifications met meanwhile stay queued for
+    /// [`Client::receive_alarm_notification`].
+    pub fn receive_subscription_notification(
+        &mut self,
+        subscription_id: Option<u32>,
+        timeout: Duration,
+    ) -> Result<SubscriptionNotification> {
+        let deadline = Instant::now() + timeout;
+        if let Some(id) = subscription_id {
+            if let Some(n) = self.subscriptions.pop(id) {
+                return Ok(n);
+            }
+        } else {
+            for id in self.subscriptions.ids() {
+                if let Some(n) = self.subscriptions.pop(id) {
+                    return Ok(n);
+                }
+            }
+        }
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let message = self.receive_notification(left)?;
+            let Some(id) = subscription::notification_subscription_id(&message) else {
+                continue;
+            };
+            if self.alarm_subscriptions.contains(&id) {
+                if self.alarm_frames.len() == 256 {
+                    self.alarm_frames.pop_front();
+                }
+                self.alarm_frames.push_back(message);
+                continue;
+            }
+            if self.retired_alarm_subscriptions.contains(&id) && !self.subscriptions.contains(id) {
+                continue;
+            }
+            self.route(&message)?;
+            if let Some(n) = self.subscriptions.pop(subscription_id.unwrap_or(id)) {
+                return Ok(n);
+            }
+        }
+    }
+
+    /// Queue and sequence-gap counters of a data subscription.
+    pub fn subscription_diagnostics(
+        &self,
+        subscription_id: u32,
+    ) -> Option<SubscriptionDiagnostics> {
+        self.subscriptions.diagnostics(subscription_id)
+    }
+
+    /// The live data subscriptions.
+    pub fn subscription_ids(&self) -> Vec<u32> {
+        self.subscriptions.ids()
+    }
+
+    /// Whether an alarm subscription may carry the domain filter and texts: an
+    /// S7-1200 refuses them.
+    pub fn alarm_texts_and_domain_filter(&self) -> bool {
+        !self
+            .device_string()
+            .is_some_and(|d| subscription::is_s7_1200(&d))
+    }
+
+    /// Subscribes to alarm events. `languages` are Windows LCIDs of the texts to send
+    /// (all when `None`), `domains` the alarm domains (all when `None`); both must be
+    /// `None` on an S7-1200.
+    pub fn create_alarm_subscription(
+        &mut self,
+        languages: Option<&[u32]>,
+        domains: Option<&[u16]>,
+        credit_limit: i16,
+    ) -> Result<u32> {
+        if self.subscription_container_id == 0 {
+            return Err(Error::Protocol(
+                "the PLC did not provide a subscription container".into(),
+            ));
+        }
+        let payload = crate::alarm::alarm_subscription_request(
+            self.subscription_container_id,
+            languages,
+            domains,
+            credit_limit,
+            self.alarm_texts_and_domain_filter(),
+        )
+        .map_err(argument)?;
+        let tail = payload.len() - 11;
+        let reply = self.request(function::CREATE_OBJECT, &payload, tail)?;
+        let (return_value, object_ids) = subscription::created_objects(&reply)?;
+        let Some(&id) = object_ids.first().filter(|_| return_value == 0) else {
+            return Err(Error::ReturnValue {
+                what: "alarm subscription",
+                value: return_value,
+            });
+        };
+        self.alarm_subscriptions.insert(id);
+        self.retired_alarm_subscriptions.remove(&id);
+        Ok(id)
+    }
+
+    /// Deletes an alarm subscription; its queued notifications are dropped.
+    pub fn delete_alarm_subscription(&mut self, subscription_id: u32) -> Result<()> {
+        if !self.alarm_subscriptions.contains(&subscription_id) {
+            return Err(Error::Argument(format!(
+                "unknown alarm subscription {subscription_id:#x}"
+            )));
+        }
+        let payload = subscription::delete_object_payload(subscription_id, self.qualifier_form());
+        self.request(function::DELETE_OBJECT, &payload, 4)?;
+        self.alarm_subscriptions.remove(&subscription_id);
+        self.retired_alarm_subscriptions.insert(subscription_id);
+        self.alarm_frames
+            .retain(|m| subscription::notification_subscription_id(m) != Some(subscription_id));
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for an alarm notification. Data notifications met
+    /// meanwhile go to their subscriptions' queues.
+    pub fn receive_alarm_notification(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::alarm::AlarmNotification> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let message = match self.alarm_frames.pop_front() {
+                Some(m) => m,
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.receive_notification(left)?
+                }
+            };
+            let id = subscription::notification_subscription_id(&message);
+            if let Some(id) = id {
+                if self.subscriptions.contains(id) {
+                    self.route(&message)?;
+                    continue;
+                }
+                if self.retired_alarm_subscriptions.contains(&id) {
+                    continue;
+                }
+            }
+            return Ok(crate::alarm::decode(&mut Cursor::new(&message))?);
+        }
+    }
+
+    /// Reads the PLC's active alarms; `languages` keeps only those texts.
+    pub fn read_alarms(&mut self, languages: Option<&[u32]>) -> Result<Vec<crate::alarm::Alarm>> {
+        let reply = self.request(function::EXPLORE, &crate::alarm::alarm_explore_payload(), 5)?;
+        Ok(crate::alarm::alarms_from_explore(&reply, languages)?)
     }
 }
 

@@ -106,6 +106,29 @@ impl IsoConnection {
         Ok(())
     }
 
+    /// Waits up to `timeout` for incoming bytes; false when none arrived. Leaves the
+    /// read timeout at `restore`.
+    pub fn wait_readable(&self, timeout: Duration, restore: Duration) -> Result<bool> {
+        self.stream
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        let mut byte = [0u8; 1];
+        let result = self.stream.peek(&mut byte);
+        self.stream.set_read_timeout(Some(restore))?;
+        match result {
+            Ok(0) => Err(Error::Protocol("the PLC closed the connection".into())),
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn send_raw(&mut self, data: &[u8]) -> Result<()> {
         self.stream.write_all(data)?;
         Ok(())

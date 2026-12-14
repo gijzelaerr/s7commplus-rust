@@ -323,12 +323,66 @@ def tls_checks(directory: str) -> None:
             )
 
 
+def subscription_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+) -> None:
+    """A data subscription on DB3's Int (LID 2) and a missing DB9: the initial value,
+    a change written in the emulator, and the error for the missing item."""
+    with emulator(tls) as server:
+        db = server.register_symbolic_db(
+            3, bytearray(16), 0x90000001, b"", {(2,): ("Int", 0, 0)}
+        )
+        db.write(0, b"\x00\x2a")
+        process = subprocess.Popen(
+            [
+                str(CLI),
+                *flags,
+                "127.0.0.1",
+                str(server.port),
+                "subscribe",
+                "14",
+                "8A0E0003.2",
+                "8A0E0009.2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert process.stdout is not None
+        first = process.stdout.readline().strip()
+        db.write(0, b"\x04\xd2")
+        second = process.stdout.readline().strip()
+        # Twelve more changes: past the credit limit of 10, so they arrive only if the
+        # client replenishes the credits.
+        later = []
+        for value in range(12):
+            db.write(0, bytes([0, value]))
+            later.append(process.stdout.readline().strip())
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate()
+        expect(
+            "1=002a" in first and "2=error" in first,
+            f"{label} subscription: the initial value and the missing item's error: {first!r} {stderr.strip()!r}",
+        )
+        expect("1=04d2" in second, f"{label} subscription: the change: {second!r}")
+        expect(
+            later[-1].endswith("1=000b") and process.returncode == 0,
+            f"{label} subscription: changes past the credit limit, then the delete: {later!r} {stderr.strip()!r}",
+        )
+
+
 def main() -> None:
     if not CLI.exists():
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
     plain_checks()
+    subscription_checks("plain V1", None, ())
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
+        cert_path, key_path, pin = certificate(directory)
+        subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

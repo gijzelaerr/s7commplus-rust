@@ -16,9 +16,14 @@
 //!   read-lids AREA LID...         `0xDATATYPE HEX` of the value
 //!   browse                        `NUMBER NAME` per data block
 //!   types                         relation id and member names of each type object
+//!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
+//!                                 sequences (`8A0E0001.2`), one line each:
+//!                                 `SEQ REF=HEX...` (`REF=error STATUS` for an error)
+//!   alarms                        the active alarms: `ID STATE NAME`
 
 use s7commplus::client::{Client, ConnectOptions, DbRange};
 use s7commplus::message::ids;
+use s7commplus::subscription::{SubscriptionItem, SubscriptionSettings};
 use s7commplus::tree::Value;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -221,6 +226,35 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
         ("types", []) => {
             for object in client.type_information().map_err(e)? {
                 println!("0x{:08x} {}", object.relation_id, object.names.join(","));
+            }
+        }
+        ("subscribe", [count, sequences @ ..]) if !sequences.is_empty() => {
+            let count: usize = number(count)?;
+            let items = sequences
+                .iter()
+                .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let settings = SubscriptionSettings {
+                cycle_ms: 50,
+                ..SubscriptionSettings::default()
+            };
+            let id = client.create_subscription(&items, settings).map_err(e)?;
+            for _ in 0..count {
+                let n = client
+                    .receive_subscription_notification(Some(id), Duration::from_secs(10))
+                    .map_err(e)?;
+                let mut fields = vec![n.sequence_number.to_string()];
+                fields.extend(n.values.iter().map(|(r, v)| format!("{r}={}", hex(v))));
+                fields.extend(n.errors.iter().map(|(r, s)| format!("{r}=error {s:#04x}")));
+                println!("{}", fields.join(" "));
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+            client.delete_subscription(id).map_err(e)?;
+        }
+        ("alarms", []) => {
+            for alarm in client.read_alarms(None).map_err(e)? {
+                println!("{} {:?} {}", alarm.cpu_alarm_id, alarm.state, alarm.name);
             }
         }
         _ => {

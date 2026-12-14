@@ -1,12 +1,13 @@
 # s7commplus-rust
 
 An unofficial Rust implementation of the Siemens S7CommPlus protocol (S7-1200 and
-S7-1500), with a `no_std` core and no dependencies. Its codecs are
+S7-1500), with a `no_std` (`alloc`) codec core. Its codecs are
 checked against the [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus)
 conformance corpus, the language-neutral cases generated from the Lean model.
 
-**Status:** started. The VLQ decoders pass the corpus's `u32`, `u64`, `i32` and `i64`
-cases. There is no client yet. Do not connect this to production equipment: test only
+**Status:** early. The decoders pass every kind of the corpus: VLQs, PValues, the
+legitimation challenge, protection level and mode, vartype and varname lists,
+subscription and alarm notifications. There is no client yet. Do not connect this to production equipment: test only
 against an isolated, non-safety-critical controller.
 
 ## Build

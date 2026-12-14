@@ -8,9 +8,14 @@ description = "Unofficial S7CommPlus client, checked against the lean-s7commplus
 repository = "https://github.com/gijzelaerr/s7commplus-rust"
 publish = false
 
+[features]
+default = ["std"]
+std = []
+
 [lib]
 name = "s7commplus"
 
 [[bin]]
 name = "s7commplus-decode-oracle"
 path = "src/bin/decode_oracle.rs"
+required-features = ["std"]

@@ -1,10 +1,19 @@
 //! Unofficial S7CommPlus (S7-1200 and S7-1500).
 //!
-//! The codecs are checked against the lean-s7commplus conformance corpus. The core is
-//! `no_std`; the client, when added, will live behind the `std` feature.
-#![no_std]
+//! The codecs are checked against the lean-s7commplus conformance corpus. The codec core
+//! is `no_std` with `alloc`; the client lives behind the `std` feature.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod alarm;
+pub mod cursor;
+pub mod legitimation;
+pub mod notification;
+pub mod pvalue;
+pub mod tree;
+pub mod typeinfo;
 pub mod vlq;
 
 /// Why a decoder refused its input.
@@ -16,14 +25,28 @@ pub enum DecodeError {
     TooLong,
     /// The value does not fit its type.
     Range,
+    /// A field holds a value the decoder does not accept.
+    Invalid {
+        /// Where the field starts.
+        offset: usize,
+        /// What is wrong.
+        what: &'static str,
+    },
+    /// The PLC answered with a nonzero return value.
+    Remote(u64),
 }
 
 impl core::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            DecodeError::Truncated => "input ends inside the value",
-            DecodeError::TooLong => "more groups than the type allows",
-            DecodeError::Range => "value does not fit the type",
-        })
+        match self {
+            DecodeError::Truncated => f.write_str("input ends inside the value"),
+            DecodeError::TooLong => f.write_str("more groups than the type allows"),
+            DecodeError::Range => f.write_str("value does not fit the type"),
+            DecodeError::Invalid { offset, what } => write!(f, "{what} at offset {offset}"),
+            DecodeError::Remote(code) => write!(f, "PLC return value {code:#x}"),
+        }
     }
 }
+
+#[cfg(feature = "std")]
+impl std::error::Error for DecodeError {}

@@ -20,8 +20,14 @@
 //!                                 sequences (`8A0E0001.2`), one line each:
 //!                                 `SEQ REF=HEX...` (`REF=error STATUS` for an error)
 //!   alarms                        the active alarms: `ID STATE NAME`
+//!   cpu-state                     RUN, STOP or UNKNOWN
+//!   stop | run                    puts the CPU in STOP or RUN and waits for it
+//!   time                          the PLC clock, nanoseconds since 1970 UTC
+//!   set-time NANOSECONDS|now
+//!   identify                      one `field value` line per I&M field and the module name
 
 use s7commplus::client::{Client, ConnectOptions, DbRange};
+use s7commplus::device::OperatingStateRequest;
 use s7commplus::message::ids;
 use s7commplus::subscription::{SubscriptionItem, SubscriptionSettings};
 use s7commplus::tree::Value;
@@ -251,6 +257,52 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 let _ = std::io::stdout().flush();
             }
             client.delete_subscription(id).map_err(e)?;
+        }
+        ("cpu-state", []) => {
+            let state = client.get_cpu_state().map_err(e)?;
+            println!("{}", format!("{state:?}").to_uppercase());
+        }
+        ("stop", []) | ("run", []) => {
+            let state = if command == "stop" {
+                OperatingStateRequest::Stop
+            } else {
+                OperatingStateRequest::Run
+            };
+            client
+                .set_plc_operating_state(state, Some(Duration::from_secs(20)))
+                .map_err(e)?;
+        }
+        ("time", []) => println!("{}", client.get_plc_time_ns().map_err(e)?),
+        ("set-time", [value]) => {
+            let ns = if value == "now" {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos() as u64
+            } else {
+                number(value)?
+            };
+            client.set_plc_time_ns(ns).map_err(e)?;
+        }
+        ("identify", []) => {
+            let id = client.read_identification().map_err(e)?;
+            let fields = [
+                ("order-number", id.order_number),
+                ("serial-number", id.serial_number),
+                (
+                    "hardware-revision",
+                    id.hardware_revision.map(|v| v.to_string()),
+                ),
+                ("firmware", id.firmware),
+                ("plant-designation", id.plant_designation),
+                ("location", id.location),
+                ("installation-date", id.installation_date),
+                ("additional-information", id.additional_information),
+                ("module-name", id.module_name),
+            ];
+            for (name, value) in fields {
+                println!("{name} {}", value.as_deref().unwrap_or("-"));
+            }
         }
         ("alarms", []) => {
             for alarm in client.read_alarms(None).map_err(e)? {

@@ -13,7 +13,8 @@ default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, fea
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
 data blocks and reads type information. Data subscriptions route notifications to
 bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
-notifications (with texts and associated values) and `read_alarms` follow
+notifications (with texts and associated values), `read_alarms`, the CPU operating
+state (read, STOP, RUN), the PLC clock and the I&M identification follow
 s7commplus. It is tested against the s7commplus emulator only, not yet on a real
 PLC; the emulator serves data subscriptions but not alarms, whose requests are
 pinned byte for byte to what s7commplus sends. Missing: the V1 SessionKey handshake
@@ -35,7 +36,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

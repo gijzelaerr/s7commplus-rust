@@ -20,7 +20,7 @@ use crate::subscription::{
 use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
 use crate::values::{self, TagValue};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tls")]
@@ -123,6 +123,20 @@ pub struct Client {
     relation_id: u32,
     /// The browsed tags `read_tag` and the other name-based operations resolve in.
     tag_catalog: Option<SymbolCatalog>,
+    /// The data-block list (name, number, RID) the catalog was browsed from.
+    block_signature: Option<Vec<(String, u32, u32)>>,
+    /// Modification time of each browsed data block's type info, where reported.
+    type_info_times: BTreeMap<u32, Vec<u8>>,
+    /// Type-info objects whose time the PLC does not answer a filtered EXPLORE for:
+    /// checked by the data-block list only.
+    type_info_unanswered: BTreeSet<u32>,
+    /// The host and options of `connect`, for `reconnect`.
+    host: String,
+    options: ConnectOptions,
+    /// Reconnects so far.
+    generation: u64,
+    /// Data subscriptions live when the previous session ended, for `resubscribe`.
+    lost_subscriptions: Vec<(u32, Vec<SubscriptionItem>, SubscriptionSettings)>,
     /// Most items per multi-item request.
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
@@ -203,6 +217,13 @@ impl Client {
             retired_alarm_subscriptions: BTreeSet::new(),
             alarm_frames: VecDeque::new(),
             tag_catalog: None,
+            block_signature: None,
+            type_info_times: BTreeMap::new(),
+            type_info_unanswered: BTreeSet::new(),
+            host: host.to_string(),
+            options: options.clone(),
+            generation: 0,
+            lost_subscriptions: Vec::new(),
             change_counter: 1,
             relation_id: subscription::FIRST_RELATION_ID,
             max_items_per_request: options.max_items_per_request,
@@ -1047,18 +1068,36 @@ impl Client {
     }
 
     /// Every readable tag of the data blocks and process areas: name, access sequence,
-    /// software datatype and offsets (s7commplus `browse()`).
+    /// software datatype and offsets (s7commplus `browse()`). Some firmware (S7-1200 FW
+    /// V4.1) resets the connection after the first symbolic read of a session; a browse
+    /// step that loses the connection reconnects ([`Client::reconnect`]) and runs again,
+    /// once.
     pub fn browse(&mut self) -> Result<Vec<VarInfo>> {
+        Ok(self.browse_layout()?.0)
+    }
+
+    /// [`Client::browse`], also returning the data-block list and the type-info
+    /// modification times that the program-change check compares.
+    #[allow(clippy::type_complexity)]
+    fn browse_layout(
+        &mut self,
+    ) -> Result<(
+        Vec<VarInfo>,
+        Vec<(String, u32, u32)>,
+        BTreeMap<u32, Vec<u8>>,
+    )> {
+        let blocks = self.list_datablocks()?;
         let mut roots = Vec::new();
-        for block in self.list_datablocks()? {
+        for block in &blocks {
             if block.number == 0 || block.relation_id == 0 {
                 continue;
             }
-            match self.type_info_rid(block.relation_id)? {
-                Some(rid) if rid != 0 => roots.push(browse::Root {
-                    name: block.name,
-                    access_id: block.relation_id,
-                    type_info_rid: rid,
+            let rid = block.relation_id;
+            match self.with_reconnect(|client| client.type_info_rid(rid))? {
+                Some(ti) if ti != 0 => roots.push(browse::Root {
+                    name: block.name.clone(),
+                    access_id: rid,
+                    type_info_rid: ti,
                 }),
                 _ => {}
             }
@@ -1070,8 +1109,115 @@ impl Client {
                 type_info_rid,
             });
         }
-        let objects = self.type_information()?;
-        Ok(browse::build(&roots, &objects))
+        let objects = self.with_reconnect(Client::type_information)?;
+        let times = objects
+            .iter()
+            .filter(|o| roots.iter().any(|r| r.type_info_rid == o.relation_id))
+            .filter_map(|o| Some((o.relation_id, o.modification_time.clone()?)))
+            .collect();
+        Ok((
+            browse::build(&roots, &objects),
+            block_signature(&blocks),
+            times,
+        ))
+    }
+
+    /// Runs `op`; when it loses the connection, reconnects and runs it again, once.
+    fn with_reconnect<T>(&mut self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
+        match op(self) {
+            Err(Error::Io(_)) => {
+                self.reconnect()?;
+                op(self)
+            }
+            other => other,
+        }
+    }
+}
+
+/// The identity of a data-block list, for detecting a program change.
+fn block_signature(blocks: &[DataBlock]) -> Vec<(String, u32, u32)> {
+    let mut signature: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.name.clone(), b.number, b.relation_id))
+        .collect();
+    signature.sort();
+    signature
+}
+
+/// Reconnecting.
+impl Client {
+    /// Closes this session and opens a new one with the host and options of
+    /// [`Client::connect`] (legitimating with its password again). The data
+    /// subscriptions that were live are kept for [`Client::resubscribe`]; alarm
+    /// subscriptions must be created again, and notifications from the gap are lost.
+    /// The tag catalog and request limits carry over. A failed attempt leaves the
+    /// client disconnected; it can be repeated once the PLC is back.
+    pub fn reconnect(&mut self) -> Result<()> {
+        for spec in self.subscriptions.specs() {
+            if !self
+                .lost_subscriptions
+                .iter()
+                .any(|(id, _, _)| *id == spec.0)
+            {
+                self.lost_subscriptions.push(spec);
+            }
+        }
+        self.subscriptions.clear();
+        self.alarm_subscriptions.clear();
+        self.retired_alarm_subscriptions.clear();
+        self.alarm_frames.clear();
+        self.notifications.clear();
+        if self.connected {
+            self.disconnect();
+        }
+        let mut fresh = Client::connect(&self.host, &self.options)?;
+        fresh.tag_catalog = self.tag_catalog.take();
+        fresh.block_signature = self.block_signature.take();
+        fresh.type_info_times = std::mem::take(&mut self.type_info_times);
+        fresh.type_info_unanswered = std::mem::take(&mut self.type_info_unanswered);
+        fresh.lost_subscriptions = std::mem::take(&mut self.lost_subscriptions);
+        fresh.max_items_per_request = self.max_items_per_request;
+        fresh.max_request_bytes = self.max_request_bytes;
+        fresh.generation = self.generation + 1;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// How many times the client has reconnected; a change means a new session.
+    pub fn connection_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The ids of the data subscriptions lost with an earlier session and not yet
+    /// restored.
+    pub fn lost_subscription_ids(&self) -> Vec<u32> {
+        self.lost_subscriptions
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect()
+    }
+
+    /// Stops remembering the subscriptions lost with an earlier session.
+    pub fn forget_lost_subscriptions(&mut self) {
+        self.lost_subscriptions.clear();
+    }
+
+    /// Creates the data subscriptions lost with the previous session again, with their
+    /// items and settings: `Ok` maps an old id to its new one, `Err` is a subscription
+    /// the PLC refused, which stays remembered for another try.
+    pub fn resubscribe(&mut self) -> Vec<(u32, Result<u32>)> {
+        let lost = std::mem::take(&mut self.lost_subscriptions);
+        let mut results = Vec::with_capacity(lost.len());
+        for (id, items, settings) in lost {
+            match self.create_subscription(&items, settings) {
+                Ok(new_id) => results.push((id, Ok(new_id))),
+                Err(e) => {
+                    self.lost_subscriptions.push((id, items, settings));
+                    results.push((id, Err(e)));
+                }
+            }
+        }
+        results
     }
 }
 
@@ -1083,14 +1229,91 @@ impl Client {
 impl Client {
     /// Browses the PLC again and replaces the tag catalog.
     pub fn refresh_tag_catalog(&mut self) -> Result<&SymbolCatalog> {
-        let variables = self.browse()?;
+        let (variables, signature, times) = self.browse_layout()?;
         let catalog = SymbolCatalog::from_browse(&variables).map_err(Error::Protocol)?;
+        self.block_signature = Some(signature);
+        self.type_info_times = times;
+        let unanswered = &self.type_info_unanswered;
+        self.type_info_times
+            .retain(|rid, _| !unanswered.contains(rid));
         Ok(self.tag_catalog.insert(catalog))
     }
 
     /// Forgets the tag catalog; the next name lookup browses again.
     pub fn invalidate_tag_catalog(&mut self) {
         self.tag_catalog = None;
+        self.block_signature = None;
+        self.type_info_times.clear();
+        self.type_info_unanswered.clear();
+    }
+
+    /// Browses again when the PLC program changed since the catalog was browsed, and
+    /// returns whether it did. Named reads and writes carry symbol CRC 0, so a stale
+    /// address may name another variable after a download. This compares the
+    /// data-block list and, when that is unchanged, the type-info modification time of
+    /// every browsed data block (one small EXPLORE each); a time that no longer answers
+    /// counts as a change. Without a catalog it browses one.
+    ///
+    /// It narrows the window in which a stale address is used, it does not close it
+    /// (s7commplus `refresh_caches_if_program_changed`): a change confined to a nested
+    /// UDT may not show in the block's own time. Call [`Client::refresh_tag_catalog`]
+    /// after a known download, and this before writing after a possible one.
+    pub fn refresh_caches_if_program_changed(&mut self) -> Result<bool> {
+        if self.tag_catalog.is_none() {
+            self.refresh_tag_catalog()?;
+            return Ok(true);
+        }
+        let blocks = self.list_datablocks()?;
+        if Some(block_signature(&blocks)) != self.block_signature {
+            self.refresh_tag_catalog()?;
+            return Ok(true);
+        }
+        let times: Vec<(u32, Vec<u8>)> = self
+            .type_info_times
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for (rid, seen) in times {
+            let current = self.type_info_time(rid)?;
+            if current.as_ref() != Some(&seen) {
+                self.refresh_tag_catalog()?;
+                if current.is_none() && self.type_info_times.get(&rid) == Some(&seen) {
+                    // Unchanged, but the PLC does not answer the filtered EXPLORE for it:
+                    // check that block by its list entry only from now on, also after
+                    // later browses (s7commplus forgets this at the next refresh and
+                    // then reports a change on every check).
+                    self.type_info_times.remove(&rid);
+                    self.type_info_unanswered.insert(rid);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The modification time of one type-info object, if the PLC reports it.
+    fn type_info_time(&mut self, rid: u32) -> Result<Option<Vec<u8>>> {
+        let trees = match self.explore(rid, &[browse::TYPE_MODIFICATION_TIME]) {
+            Ok(trees) => trees,
+            Err(Error::ReturnValue { .. } | Error::Decode(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut stack = Vec::new();
+        for item in trees.iter().flatten() {
+            match item {
+                Item::ObjectStart { relation_id, .. } => stack.push(*relation_id),
+                Item::ObjectEnd => {
+                    stack.pop();
+                }
+                Item::Attribute(browse::TYPE_MODIFICATION_TIME, value)
+                    if stack.last() == Some(&rid) =>
+                {
+                    return Ok(Some(value.raw_bytes()));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     fn catalog(&mut self) -> Result<&SymbolCatalog> {

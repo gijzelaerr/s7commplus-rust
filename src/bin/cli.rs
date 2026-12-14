@@ -27,6 +27,12 @@
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
 //!                                 sequences (`8A0E0001.2`), one line each:
 //!                                 `SEQ REF=HEX...` (`REF=error STATUS` for an error)
+//!   resubscribe COUNT SEQUENCE... one notification, then reconnects, restores the
+//!                                 subscription and waits for COUNT more
+//!   program-change                browses, prints `ready N`, waits for a line on stdin,
+//!                                 then prints `changed RESULT... N`: program-change
+//!                                 checks up to the first `false` (at most 10) and
+//!                                 the new tag count
 //!   alarms                        the active alarms: `ID STATE NAME`
 //!   cpu-state                     RUN, STOP or UNKNOWN
 //!   stop | run                    puts the CPU in STOP or RUN and waits for it
@@ -293,6 +299,63 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 let _ = std::io::stdout().flush();
             }
             client.delete_subscription(id).map_err(e)?;
+        }
+        ("resubscribe", [count, sequences @ ..]) if !sequences.is_empty() => {
+            let count: usize = number(count)?;
+            let items = sequences
+                .iter()
+                .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let settings = SubscriptionSettings {
+                cycle_ms: 50,
+                ..SubscriptionSettings::default()
+            };
+            let old = client.create_subscription(&items, settings).map_err(e)?;
+            let wait = Duration::from_secs(10);
+            let first = client
+                .receive_subscription_notification(Some(old), wait)
+                .map_err(e)?;
+            println!("before {}", first.sequence_number);
+            client.reconnect().map_err(e)?;
+            let restored = client.resubscribe();
+            let new = match restored.as_slice() {
+                [(id, Ok(new))] if *id == old => *new,
+                other => return Err(format!("resubscribe: {other:?}")),
+            };
+            println!("restored generation {}", client.connection_generation());
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            for _ in 0..count {
+                let n = client
+                    .receive_subscription_notification(Some(new), wait)
+                    .map_err(e)?;
+                let mut fields = vec![n.sequence_number.to_string()];
+                fields.extend(n.values.iter().map(|(r, v)| format!("{r}={}", hex(v))));
+                println!("{}", fields.join(" "));
+                let _ = std::io::stdout().flush();
+            }
+            client.delete_subscription(new).map_err(e)?;
+        }
+        ("program-change", []) => {
+            use std::io::{BufRead, Write};
+            let tags = client.refresh_tag_catalog().map_err(e)?.len();
+            println!("ready {tags}");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            let mut checks = Vec::new();
+            while checks.len() < 10 {
+                let changed = client.refresh_caches_if_program_changed().map_err(e)?;
+                checks.push(changed.to_string());
+                if !changed {
+                    break;
+                }
+            }
+            let tags = client.refresh_tag_catalog().map_err(e)?.len();
+            println!("changed {} {tags}", checks.join(" "));
         }
         ("cpu-state", []) => {
             let state = client.get_cpu_state().map_err(e)?;

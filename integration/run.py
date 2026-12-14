@@ -530,6 +530,76 @@ def tag_checks(
             client.disconnect()
 
 
+def reconnect_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+) -> None:
+    """A subscription survives reconnect() + resubscribe(), and a new data block is a program change.
+
+    The emulator does not answer the filtered EXPLORE for a type-info time, so each
+    block's first check after the change refreshes once and then stops being checked.
+    """
+    with emulator(tls) as server:
+        db = server.register_symbolic_db(
+            3, bytearray(16), 0x90000001, b"", {(2,): ("Int", 0, 0)}
+        )
+        db.write(0, b"\x00\x2a")
+        process = subprocess.Popen(
+            [
+                str(CLI),
+                *flags,
+                "127.0.0.1",
+                str(server.port),
+                "resubscribe",
+                "2",
+                "8A0E0003.2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert process.stdout is not None
+        lines = [process.stdout.readline().strip() for _ in range(3)]
+        db.write(0, b"\x04\xd2")
+        lines.append(process.stdout.readline().strip())
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate()
+        expect(
+            process.returncode == 0
+            and lines[0].startswith("before ")
+            and lines[1] == "restored generation 1"
+            and lines[2].endswith("1=002a")
+            and lines[3].endswith("1=04d2"),
+            f"{label}: a subscription restored on a new session: {lines} {stderr.strip()!r}",
+        )
+
+    with emulator(tls) as server:
+        server.register_db(3, {"speed": ("Real", 0), "count": ("Int", 4)})
+        process = subprocess.Popen(
+            [str(CLI), *flags, "127.0.0.1", str(server.port), "program-change"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert process.stdout is not None and process.stdin is not None
+        ready = process.stdout.readline().strip()
+        server.register_db(4, {"level": ("LReal", 0)})
+        try:
+            out, stderr = process.communicate("go\n", timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            out, stderr = process.communicate()
+        expect(
+            ready == "ready 2" and out.strip() == "changed true true true false 3",
+            f"{label}: a new data block is a program change, then no more: {ready!r} {out!r} {stderr.strip()!r}",
+        )
+
+
 def device_checks(
     label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
 ) -> None:
@@ -600,6 +670,7 @@ def main() -> None:
     device_checks("plain V1", None, (), None)
     browse_checks("plain V1", None, (), None)
     tag_checks("plain V1", None, (), None)
+    reconnect_checks("plain V1", None, ())
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)
@@ -607,6 +678,7 @@ def main() -> None:
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         tag_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        reconnect_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

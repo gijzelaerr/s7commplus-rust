@@ -285,7 +285,13 @@ pub struct TypeObject {
     pub vartypes: Vec<VartypeElement>,
     pub names: Vec<String>,
     pub tcom_size: u32,
+    /// The raw bytes of attribute 529 (VariableTypeStructModificationTime), where the
+    /// PLC reports it.
+    pub modification_time: Option<Vec<u8>>,
 }
+
+/// VariableTypeStructModificationTime (s7commplus `Ids`).
+pub const TYPE_MODIFICATION_TIME: u32 = 529;
 
 /// A browse root: a data block or a process area, and its type-info object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,6 +665,11 @@ pub fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
                     (stack.last_mut(), value.scalar().and_then(|v| v.as_i128()))
                 {
                     top.tcom_size = size as u32;
+                }
+            }
+            Item::Attribute(TYPE_MODIFICATION_TIME, value) => {
+                if let Some(top) = stack.last_mut() {
+                    top.modification_time = Some(value.raw_bytes());
                 }
             }
             Item::Vartypes(list) => {

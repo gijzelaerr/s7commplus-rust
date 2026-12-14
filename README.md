@@ -5,15 +5,45 @@ S7-1500), with a `no_std` core and no dependencies. Its codecs are
 checked against the [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus)
 conformance corpus, the language-neutral cases generated from the Lean model.
 
-**Status:** started. The VLQ decoders pass the corpus's `u32`, `u64`, `i32` and `i64`
-cases. There is no client yet. Do not connect this to production equipment: test only
-against an isolated, non-safety-critical controller.
+**Status:** early. The client opens plain (non-TLS) V1 sessions, reads and writes data
+block and memory area bytes (one item or a batch, split over requests within the
+PLC's limits), and sends EXPLORE requests. It is tested against the Python
+[s7commplus](https://github.com/gijzelaerr/s7commplus) emulator, not yet against a
+real PLC. TLS (V2/V3), password legitimation, the V1 SessionKey handshake, symbolic
+access, subscriptions and alarms are not there yet. The codecs pass the corpus's
+`u32`, `u64`, `i32`, `i64` and `pvalue` cases. Do not connect this to production
+equipment: test only against an isolated, non-safety-critical controller.
+
+```rust
+use s7commplus::{Client, ConnectOptions};
+
+let mut client = Client::connect("192.168.0.1", 102, ConnectOptions::default())?;
+let data = client.db_read(1, 0, 4)?;
+client.db_write(1, 0, &[1, 2, 3, 4])?;
+client.disconnect();
+```
+
+The codecs (`vlq`, `pvalue`, `frame`, `message`, `session`) are `no_std` with `alloc`;
+the client, transport and the `s7commplus` command-line tool need the default `std`
+feature.
 
 ## Build
 
 ```console
 cargo test
 cargo build --release
+```
+
+## Emulator test
+
+`integration/run.py` runs the command-line client against the Python emulator, with
+whole and with fragmented replies, and checks its results against the emulator's data
+and the Python client:
+
+```console
+python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@<the commit ci.yml pins>"
+cargo build --release
+python integration/run.py
 ```
 
 ## Conformance

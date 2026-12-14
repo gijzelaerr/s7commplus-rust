@@ -14,6 +14,10 @@ fn parse_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn render<T: std::fmt::Display>(result: Result<(T, usize), s7commplus::DecodeError>) -> String {
     match result {
         Ok((value, read)) => format!("ok {value} {read}"),
@@ -35,6 +39,10 @@ fn answer(line: &str) -> String {
         "u64" => render(s7commplus::vlq::decode_u64(&data)),
         "i32" => render(s7commplus::vlq::decode_i32(&data)),
         "i64" => render(s7commplus::vlq::decode_i64(&data)),
+        "pvalue" => match s7commplus::pvalue::decode_scalar(&data) {
+            Ok((value, read)) => format!("ok {} {read}", hex(&value.raw())),
+            Err(_) => "err".to_string(),
+        },
         _ => "err".to_string(),
     }
 }

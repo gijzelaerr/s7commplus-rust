@@ -8,10 +8,16 @@ on:
 permissions:
   contents: read
 
+# The commit of gijzelaerr/s7commplus whose emulator integration/run.py runs against:
+# the merge of #307, as lean-s7commplus pins it.
+env:
+  S7COMMPLUS_PIN: 417562bae54fa0d720e7b9d81e854b4dd0de1986
+
 jobs:
   build-and-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +33,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: The codecs build without std
+        run: cargo build --lib --no-default-features
       - run: cargo build --release
       - uses: actions/setup-python@v5
         with:
@@ -37,3 +45,16 @@ jobs:
           git -C .corpus checkout --quiet "$(cat CORPUS_PIN)"
       - name: The decoder oracle passes the conformance corpus
         run: python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" target/release/s7commplus-decode-oracle${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Install the Python s7commplus emulator
+        run: python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@${S7COMMPLUS_PIN}"
+      - name: The client against the emulator
+        run: python integration/run.py
+
+  msrv:
+    name: Minimum supported Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75
+      - run: cargo build --all-targets

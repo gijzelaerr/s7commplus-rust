@@ -12,8 +12,10 @@ default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, fea
 `tls`), legitimates with a password (legacy SHA-1 and the new AES/OMS exchange), and
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
 data blocks and reads type information. It is tested against the s7commplus emulator
-only, not yet on a real PLC. Missing: the V1 SessionKey handshake (S7-1200/1500
-without TLS on firmware that asks for it), subscriptions and alarms, the async client.
+only, not yet on a real PLC. The V1 SessionKey cryptography for key families 00 and 01
+(`session_key`: the SecurityKey blob, the session key and the legitimation answer)
+matches s7commplus's known answers but is not wired into the client yet. Missing: the
+SessionKey handshake itself, family 03 (PLCSIM), subscriptions and alarms, the async client.
 The TLS stack is rustls: it offers only TLS 1.3/1.2 AEAD suites with X25519 and always
 sends Extended Master Secret, which no real PLC has been checked against yet.
 
@@ -63,4 +65,5 @@ s7commplus until each is fixed.
 ## Licence
 
 MIT. Code derived from Python s7commplus keeps its attribution; the V1 SessionKey
-code, when added, derives from HarpoS7 (MIT) and will carry its notice.
+code in `src/session_key/` derives from HarpoS7 (MIT); its notice is in
+[LICENSE-HarpoS7](LICENSE-HarpoS7).

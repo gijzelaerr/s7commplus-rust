@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["std", "tls"]
-std = ["dep:sha1", "dep:sha2", "dep:aes", "dep:cbc"]
+std = ["dep:sha1", "dep:sha2", "dep:aes", "dep:cbc", "dep:hmac", "dep:num-bigint", "dep:num-traits", "dep:getrandom"]
 # TLS sessions (V2/V3) and the new legitimation exchange, with rustls.
 tls = ["std", "dep:rustls", "dep:rustls-pki-types"]
 
@@ -27,6 +27,10 @@ sha1 = { version = "0.10", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", features = ["alloc"], optional = true }
+hmac = { version = "0.12", optional = true }
+num-bigint = { version = "0.4", default-features = false, optional = true }
+num-traits = { version = "0.2", default-features = false, optional = true }
+getrandom = { version = "0.2", features = ["std"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
 
@@ -34,3 +38,6 @@ rustls-pki-types = { version = "1", optional = true }
 name = "s7commplus-cli"
 path = "src/bin/cli.rs"
 required-features = ["std"]
+
+[dev-dependencies]
+serde_json = "1"

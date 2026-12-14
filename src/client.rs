@@ -5,6 +5,7 @@
 //! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
 //! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
+use crate::block_properties::{self, BlockProperties};
 use crate::browse::{self, VarInfo};
 use crate::catalog::{SymbolCatalog, SymbolicTag};
 use crate::cursor::Cursor;
@@ -12,7 +13,7 @@ use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
-use crate::program::{self, ProgramObject};
+use crate::program::{self, BlockType, ProgramObject};
 use crate::pvalue::{datatype, PValue};
 use crate::subscription::{
     self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
@@ -84,6 +85,13 @@ pub struct DataBlock {
     pub relation_id: u32,
     pub name: String,
     pub number: u32,
+}
+
+/// A block by name or number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRef<'a> {
+    Name(&'a str),
+    Number(u16),
 }
 
 /// One item of a multi-item data-block read.
@@ -972,6 +980,41 @@ impl Client {
             &[ids::OBJECT_VARIABLE_TYPE_NAME, ids::BLOCK_NUMBER],
         )?;
         Ok(program::program_objects(&trees))
+    }
+
+    /// The properties TIA Portal shows for a block: sizes, times, title, comment and
+    /// header ([`BlockProperties`]). Sends one EXPLORE of the block; a data block given
+    /// by name, and an FB, FC or OB, are looked up in [`Client::program_objects`] first.
+    /// An OB is found only as a program-cycle (2647) or cyclic-interrupt (2640) OB.
+    pub fn block_properties(
+        &mut self,
+        block: BlockRef<'_>,
+        block_type: BlockType,
+    ) -> Result<BlockProperties> {
+        let rid = match (block, block_type) {
+            (BlockRef::Number(0), _) => {
+                return Err(Error::Argument("a block number is 1 to 65535".into()));
+            }
+            (BlockRef::Number(n), BlockType::Db) => ids::DB_ACCESS_AREA_BASE | u32::from(n),
+            (block, _) => {
+                // FBs sit in more than one RID area, so their RID is looked up.
+                let objects = self.program_objects()?;
+                objects
+                    .iter()
+                    .find(|o| {
+                        o.block_type() == Some(block_type)
+                            && (block_type != BlockType::Db || o.is_datablock())
+                            && match block {
+                                BlockRef::Name(name) => o.name == name,
+                                BlockRef::Number(n) => o.block_number == Some(u32::from(n)),
+                            }
+                    })
+                    .map(|o| o.rid)
+                    .ok_or_else(|| Error::Argument(format!("no {} {block:?}", block_type.name())))?
+            }
+        };
+        let trees = self.explore(rid, &block_properties::ATTRIBUTES)?;
+        block_properties::parse(&trees, rid).map_err(|e| Error::Protocol(format!("{e:?}")))
     }
 
     /// The type objects of the type-information container: relation id, vartypes and

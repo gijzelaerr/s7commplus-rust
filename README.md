@@ -18,7 +18,9 @@ assembled from their leaves, and the raw `read_tag`/`write_tag`), refreshing tha
 catalog when the program changed (`refresh_caches_if_program_changed`). `reconnect`
 opens a new session with the same options and `resubscribe` restores the data
 subscriptions lost with the old one. `program_objects` lists the program tree and
-`explore_xml` decompresses the XML metadata of an EXPLORE; the zlib preset dictionaries
+`explore_xml` decompresses the XML metadata of an EXPLORE; `block_properties` reads
+what TIA Portal shows for a block (sizes, times, title, comment, IdentES header and
+data-block kind). The zlib preset dictionaries
 most of it needs are LGPL-3.0 data from S7CommPlusDriver, embedded only with the
 `zlib-dicts` feature (see `zlib_dicts/NOTICE-S7CommPlusDriver`), so the default build
 is MIT only. Data subscriptions route notifications to
@@ -46,7 +48,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|program-change|objects|explore-xml|types|subscribe|resubscribe|alarms|cpu-state|stop|run|time|set-time|identify`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|program-change|objects|explore-xml|block-props|types|subscribe|resubscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

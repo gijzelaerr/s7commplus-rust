@@ -25,6 +25,8 @@
 //!                                 text, YYYY-MM-DD, or a time in its own unit)
 //!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
 //!                                 dictionaries need the zlib-dicts feature)
+//!   block-props DB|FB|FC|OB NAME|NUMBER
+//!                                 one `field value` line per block property
 //!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
@@ -368,6 +370,78 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             match client.explore_xml(number(rid)?, &attributes).map_err(e)? {
                 Some(text) => println!("{text}"),
                 None => return Err("no zlib stream in the reply".into()),
+            }
+        }
+        ("block-props", [kind, block]) => {
+            use s7commplus::block_properties::DataBlockKind;
+            use s7commplus::client::BlockRef;
+            use s7commplus::program::BlockType;
+            let block_type = match kind.as_str() {
+                "DB" => BlockType::Db,
+                "FB" => BlockType::Fb,
+                "FC" => BlockType::Fc,
+                "OB" => BlockType::Ob,
+                other => return Err(format!("block type {other:?} is not DB, FB, FC or OB")),
+            };
+            let block = match block.parse::<u16>() {
+                Ok(n) => BlockRef::Number(n),
+                Err(_) => BlockRef::Name(block),
+            };
+            let p = client.block_properties(block, block_type).map_err(e)?;
+            let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+            let num = |v: Option<u64>| opt(v.map(|n| n.to_string()));
+            let texts = |t: &[(String, String)]| {
+                if t.is_empty() {
+                    "-".to_string()
+                } else {
+                    t.iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                }
+            };
+            let fields = [
+                ("name", opt(p.name.clone())),
+                ("number", num(p.number)),
+                ("language", num(p.language)),
+                ("load_memory", num(p.load_memory)),
+                ("work_memory", num(p.work_memory)),
+                ("block_modified_ns", num(p.block_modified_ns)),
+                ("interface_modified_ns", num(p.interface_modified_ns)),
+                ("data_modified_ns", num(p.data_modified_ns)),
+                ("last_loaded_ns", num(p.last_loaded_ns)),
+                ("title", texts(&p.title)),
+                ("comment", texts(&p.comment)),
+                ("author", opt(p.author.clone())),
+                ("family", opt(p.family.clone())),
+                ("user_defined_id", opt(p.user_defined_id.clone())),
+                ("version", opt(p.version.clone())),
+                (
+                    "block_type",
+                    opt(p.block_type.map(|t| t.name().to_string())),
+                ),
+                (
+                    "db_kind",
+                    opt(p.db_kind.map(|k| {
+                        match k {
+                            DataBlockKind::Global => "global",
+                            DataBlockKind::Instance => "instance",
+                            DataBlockKind::Udt => "udt",
+                            DataBlockKind::Unknown => "unknown",
+                        }
+                        .to_string()
+                    })),
+                ),
+                ("db_type_name", opt(p.db_type_name.clone())),
+                ("db_type_number", num(p.db_type_number)),
+                ("datablock_type", opt(p.datablock_type.clone())),
+                (
+                    "type_info_rid",
+                    opt(p.type_info_rid.map(|r| format!("{r:#010x}"))),
+                ),
+            ];
+            for (field, value) in fields {
+                println!("{field} {value}");
             }
         }
         ("objects", []) => {

@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod alarm;
 pub mod blob;
+pub mod block_properties;
 pub mod browse;
 pub mod catalog;
 #[cfg(feature = "std")]

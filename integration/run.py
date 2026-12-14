@@ -422,6 +422,52 @@ def browse_checks(
             xml.returncode == 0 and xml.stdout.rstrip("\n") == comments,
             f"{label}: explore-xml decompresses a LineComm document: {xml.stdout!r} {xml.stderr!r}",
         )
+        db3 = server.get_db(3)
+        assert db3 is not None
+        db3.titles = {1033: "Drive data", 1031: "Antriebsdaten"}
+        db3.comments = {1033: "Speed and count"}
+        db3.ident_es = db3.ident_es.replace(
+            '<HeaderData Version="0.1" />',
+            '<HeaderData Author="Gijs" Family="Drives" Name="ID7" Version="0.2" />',
+        )
+        server.register_program_object(0x8A12003C, 2578, "Motor", 60)
+        properties = {
+            ("DB", "3"): cli(server.port, "block-props", "DB", "3", flags=flags),
+            ("DB", "DB3"): cli(server.port, "block-props", "DB", "DB3", flags=flags),
+            ("FB", "Motor"): cli(
+                server.port, "block-props", "FB", "Motor", flags=flags
+            ),
+        }
+        client = python_client(server.port, tls_ca)
+        try:
+            for (kind, block), result in properties.items():
+                p = client.block_properties(
+                    int(block) if block.isdigit() else block, block_type=kind
+                )
+
+                def show(value: object) -> str:
+                    if value is None:
+                        return "-"
+                    if isinstance(value, dict):
+                        return ";".join(f"{k}={v}" for k, v in value.items()) or "-"
+                    return str(value)
+
+                expected_props = [
+                    f"{field} {show(getattr(p, field))}"
+                    for field in (
+                        "name", "number", "language", "load_memory", "work_memory", "block_modified_ns",
+                        "interface_modified_ns", "data_modified_ns", "last_loaded_ns", "title", "comment",
+                        "author", "family", "user_defined_id", "version", "block_type", "db_kind",
+                        "db_type_name", "db_type_number", "datablock_type",
+                    )
+                ] + [f"type_info_rid {'-' if p.type_info_rid is None else f'{p.type_info_rid:#010x}'}"]  # fmt: skip
+                expect(
+                    result.returncode == 0
+                    and result.stdout.splitlines() == expected_props,
+                    f"{label}: block-props {kind} {block} matches Python: {result.stdout!r} {expected_props} {result.stderr!r}",
+                )
+        finally:
+            client.disconnect()
         objects = cli(server.port, "objects", flags=flags)
         client = python_client(server.port, tls_ca)
         try:

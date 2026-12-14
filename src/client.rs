@@ -916,11 +916,7 @@ impl Client {
     /// EXPLOREs an object for the given attributes of its children (all when empty) and
     /// returns the object trees of the reply.
     pub fn explore(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Vec<Vec<Item>>> {
-        let reply = self.request(
-            function::EXPLORE,
-            &message::explore_payload(explore_id, attributes),
-            5,
-        )?;
+        let reply = self.explore_raw(explore_id, attributes)?;
         message::explore_trees(&reply).map_err(|e| match e {
             crate::DecodeError::Remote(value) => Error::ReturnValue {
                 what: "EXPLORE",
@@ -928,6 +924,31 @@ impl Client {
             },
             other => Error::Decode(other),
         })
+    }
+
+    /// EXPLOREs an object and returns the reply payload undecoded, its return value
+    /// first.
+    pub fn explore_raw(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Vec<u8>> {
+        self.request(
+            function::EXPLORE,
+            &message::explore_payload(explore_id, attributes),
+            5,
+        )
+    }
+
+    /// EXPLOREs an object and decompresses the first zlib stream of the reply: XML
+    /// metadata such as interface descriptions and comments. `None` when the reply holds
+    /// no stream that decompresses; streams compressed against a preset dictionary need
+    /// the `zlib-dicts` feature.
+    pub fn explore_xml(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Option<String>> {
+        let reply = self.explore_raw(explore_id, attributes)?;
+        match message::return_value(&reply)? {
+            0 => Ok(crate::blob::find_and_decompress(&reply)),
+            value => Err(Error::ReturnValue {
+                what: "EXPLORE",
+                value,
+            }),
+        }
     }
 
     /// The data blocks of the PLC program.

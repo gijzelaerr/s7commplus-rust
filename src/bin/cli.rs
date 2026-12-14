@@ -23,6 +23,8 @@
 //!   get NAME...                   `NAME=VALUE` per tag, struct or array
 //!   set NAME VALUE                writes a tag from its text form (bool, number,
 //!                                 text, YYYY-MM-DD, or a time in its own unit)
+//!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
+//!                                 dictionaries need the zlib-dicts feature)
 //!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
@@ -357,6 +359,16 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             }
             let tags = client.refresh_tag_catalog().map_err(e)?.len();
             println!("changed {} {tags}", checks.join(" "));
+        }
+        ("explore-xml", [rid, attributes @ ..]) => {
+            let attributes = attributes
+                .iter()
+                .map(|a| number(a))
+                .collect::<Result<Vec<u32>, _>>()?;
+            match client.explore_xml(number(rid)?, &attributes).map_err(e)? {
+                Some(text) => println!("{text}"),
+                None => return Err("no zlib stream in the reply".into()),
+            }
         }
         ("objects", []) => {
             for o in client.program_objects().map_err(e)? {

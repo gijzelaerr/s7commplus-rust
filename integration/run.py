@@ -415,6 +415,13 @@ def browse_checks(
             )
             for t in tags
         ]
+        comments = '<CommentDictionary><Comment Path="1"><DictEntry Language="en-US">Speed ä</DictEntry></Comment></CommentDictionary>'
+        server.add_explore_document(0x8A0E0003, 2546, 0x3C55436A, comments)
+        xml = cli(server.port, "explore-xml", "3", "2546", flags=flags)
+        expect(
+            xml.returncode == 0 and xml.stdout.rstrip("\n") == comments,
+            f"{label}: explore-xml decompresses a LineComm document: {xml.stdout!r} {xml.stderr!r}",
+        )
         objects = cli(server.port, "objects", flags=flags)
         client = python_client(server.port, tls_ca)
         try:

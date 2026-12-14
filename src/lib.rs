@@ -8,13 +8,29 @@
 extern crate alloc;
 
 pub mod alarm;
+#[cfg(feature = "std")]
+pub mod client;
+#[cfg(feature = "std")]
+pub mod crypto;
 pub mod cursor;
+#[cfg(feature = "std")]
+pub mod error;
 pub mod legitimation;
+pub mod message;
 pub mod notification;
 pub mod pvalue;
+#[cfg(feature = "tls")]
+pub mod tls;
+#[cfg(feature = "std")]
+pub mod transport;
 pub mod tree;
 pub mod typeinfo;
 pub mod vlq;
+
+#[cfg(feature = "std")]
+pub use client::{Client, ConnectOptions};
+#[cfg(feature = "std")]
+pub use error::Error;
 
 /// Why a decoder refused its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

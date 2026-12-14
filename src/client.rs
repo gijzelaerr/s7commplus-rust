@@ -1,0 +1,1021 @@
+//! The S7CommPlus client: session setup (plain V1, or V2/V3 over TLS), password
+//! legitimation, data-block and area reads and writes, symbolic access and browsing.
+//!
+//! The order of the handshake and the request layouts follow s7commplus
+//! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
+//! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
+
+use crate::cursor::Cursor;
+use crate::error::{Error, Result};
+use crate::legitimation::{self, LegitimationMode};
+use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
+use crate::pvalue::{datatype, PValue};
+use crate::transport::{IsoConnection, REMOTE_TSAP};
+use crate::tree::{Item, Value};
+use crate::typeinfo::VartypeElement;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "tls")]
+use crate::tls::{TlsChannel, TlsOptions};
+
+/// How to connect.
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    /// The TCP port, 102 on a PLC.
+    pub port: u16,
+    /// Bounds the TCP connect and the handshake together.
+    pub timeout: Duration,
+    /// Bounds the wait for each reply.
+    pub request_timeout: Duration,
+    /// Run the session over TLS (required by V2/V3 PLCs, S7-1200 FW >= V4.3 and
+    /// S7-1500 FW >= V2.9 with secure communication).
+    #[cfg(feature = "tls")]
+    pub tls: Option<TlsOptions>,
+    /// Legitimate with this password after connecting when the PLC restricts access.
+    pub password: Option<String>,
+    /// The user name of a UMAC login (new legitimation only).
+    pub username: Option<String>,
+    /// The called TSAP: `SIMATIC-ROOT-HMI` (default), `SIMATIC-ROOT-ES` or similar.
+    pub remote_tsap: Vec<u8>,
+    /// Most items one multi-item read or write request carries (0: no limit).
+    pub max_items_per_request: usize,
+    /// Largest request frame a multi-item read or write sends (0: no limit).
+    pub max_request_bytes: usize,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        ConnectOptions {
+            port: 102,
+            timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            #[cfg(feature = "tls")]
+            tls: None,
+            password: None,
+            username: None,
+            remote_tsap: REMOTE_TSAP.to_vec(),
+            max_items_per_request: 50,
+            max_request_bytes: 900,
+        }
+    }
+}
+
+/// Protection levels as the PLC reports them; lower is more privileged.
+pub mod access_level {
+    pub const NO_PROTECTION: u32 = 0;
+    pub const FULL_ACCESS: u32 = 1;
+    pub const READ_ACCESS: u32 = 2;
+    pub const HMI_ACCESS: u32 = 3;
+    pub const NO_ACCESS: u32 = 4;
+}
+
+/// A data block of the PLC program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataBlock {
+    pub relation_id: u32,
+    pub name: String,
+    pub number: u32,
+}
+
+/// One item of a multi-item data-block read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbRange {
+    pub db: u16,
+    pub start: u32,
+    pub size: u32,
+}
+
+/// A connected S7CommPlus session.
+pub struct Client {
+    iso: IsoConnection,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsChannel>,
+    /// Received application bytes not yet assembled into a message.
+    stream: Vec<u8>,
+    session_id: u32,
+    subscription_container_id: u32,
+    sequence: u16,
+    protocol_version: u8,
+    with_integrity_id: bool,
+    integrity_id_read: u32,
+    integrity_id_write: u32,
+    server_session_version: Option<Vec<u8>>,
+    protection_level: Option<u32>,
+    oms_secret: Option<[u8; 32]>,
+    request_timeout: Duration,
+    /// Notifications that arrived while a reply was awaited.
+    notifications: VecDeque<Vec<u8>>,
+    /// Most items per multi-item request.
+    pub max_items_per_request: usize,
+    /// Largest multi-item request frame.
+    pub max_request_bytes: usize,
+    connected: bool,
+}
+
+/// Function codes whose IntegrityId comes from the read counter.
+fn reads(function: u16) -> bool {
+    matches!(
+        function,
+        function::GET_MULTI_VARIABLES
+            | function::EXPLORE
+            | function::GET_VAR_SUBSTREAMED
+            | function::GET_LINK
+            | function::GET_VARIABLE
+    )
+}
+
+/// Function codes sent with transport flags 0x34; the rest use 0x36.
+fn flags_34(function: u16) -> bool {
+    matches!(
+        function,
+        function::DELETE_OBJECT
+            | function::EXPLORE
+            | function::GET_MULTI_VARIABLES
+            | function::GET_VAR_SUBSTREAMED
+            | function::SET_MULTI_VARIABLES
+            | function::SET_VARIABLE
+            | function::SET_VAR_SUBSTREAMED
+            | function::GET_LINK
+            | function::GET_VARIABLE
+            | function::BEGIN_SEQUENCE
+            | function::END_SEQUENCE
+            | function::INVOKE
+    )
+}
+
+/// Whether a SystemEvent payload may be passed over while a reply is awaited: one of 16
+/// bytes, or one without a Struct after its 16 fixed bytes (an informational message).
+fn system_event_skippable(payload: &[u8]) -> bool {
+    payload.len() == 16 || (payload.len() >= 20 && payload[16..20] != [0, 0, 0, 0x17])
+}
+
+const MAX_SYSTEM_EVENTS: usize = 16;
+const MAX_STALE_REPLIES: usize = 16;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Client {
+    /// Connects and opens a session.
+    pub fn connect(host: &str, options: &ConnectOptions) -> Result<Client> {
+        let deadline = Instant::now() + options.timeout;
+        let iso =
+            IsoConnection::connect(host, options.port, options.timeout, &options.remote_tsap)?;
+        let mut client = Client {
+            iso,
+            #[cfg(feature = "tls")]
+            tls: None,
+            stream: Vec::new(),
+            session_id: 0,
+            subscription_container_id: 0,
+            sequence: 0,
+            protocol_version: version::V1,
+            with_integrity_id: false,
+            integrity_id_read: 0,
+            integrity_id_write: 0,
+            server_session_version: None,
+            protection_level: None,
+            oms_secret: None,
+            request_timeout: options.request_timeout,
+            notifications: VecDeque::new(),
+            max_items_per_request: options.max_items_per_request,
+            max_request_bytes: options.max_request_bytes,
+            connected: false,
+        };
+        let result = client.handshake(host, options, deadline);
+        if let Err(e) = result {
+            client.iso.close();
+            return Err(e);
+        }
+        Ok(client)
+    }
+
+    fn handshake(&mut self, host: &str, options: &ConnectOptions, deadline: Instant) -> Result<()> {
+        let remaining = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        };
+        #[cfg(feature = "tls")]
+        let use_tls = options.tls.is_some();
+        #[cfg(not(feature = "tls"))]
+        let use_tls = false;
+        let _ = host;
+
+        // InitSSL is sent only when TLS follows: a CPU 1511-1 PN FW V2.9.9 ends a session
+        // that sent it without starting TLS (s7commplus#34).
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &options.tls {
+            let sequence = self.next_sequence();
+            let mut request = message::request_header(function::INIT_SSL, sequence, 0, 0x30);
+            request.extend_from_slice(&[0, 0, 0, 0]);
+            self.send_frame(&message::encode_frame(version::V1, &request))?;
+            self.iso.set_timeout(remaining())?;
+            let (_, data) = self.receive_message()?;
+            if data.len() < 10 {
+                return Err(Error::Protocol("InitSSL reply too short".into()));
+            }
+            let channel = TlsChannel::handshake(&mut self.iso, host, tls)?;
+            self.oms_secret = channel.oms_secret();
+            self.tls = Some(channel);
+        }
+
+        // CreateObject, always in a V1 frame.
+        let sequence = self.next_sequence();
+        let mut request = message::request_header(
+            function::CREATE_OBJECT,
+            sequence,
+            ids::NULL_SERVER_SESSION,
+            0x36,
+        );
+        request.extend_from_slice(&message::create_object_payload());
+        self.send_frame(&message::encode_frame(version::V1, &request))?;
+        self.iso.set_timeout(remaining())?;
+        let (frame_version, data) = self.receive_reply(function::CREATE_OBJECT, sequence)?;
+        let payload = &data[10..];
+        let reply = message::decode_create_object_reply(payload).map_err(|e| match e {
+            crate::DecodeError::Remote(value) => Error::ReturnValue {
+                what: "CreateObject (no session id)",
+                value,
+            },
+            other => Error::Decode(other),
+        })?;
+        self.session_id = reply.session_id;
+        self.subscription_container_id = reply.subscription_container_id;
+        self.protocol_version = frame_version;
+        if use_tls {
+            // After CreateObject, data PDUs over TLS use V2 frames.
+            self.protocol_version = version::V2;
+        }
+        let Some(server_session_version) = reply.server_session_version.clone() else {
+            return Err(if reply.return_value != 0 {
+                Error::ReturnValue {
+                    what: "CreateObject (the PLC refused the session)",
+                    value: reply.return_value,
+                }
+            } else {
+                Error::Protocol("the PLC sent no ServerSessionVersion".into())
+            });
+        };
+        if !use_tls && reply.challenge.is_some() {
+            return Err(Error::Protocol(
+                "the PLC asks for a V1 SessionKey handshake, which this client does not support yet; \
+                 use TLS if the PLC offers it"
+                    .into(),
+            ));
+        }
+        self.server_session_version = Some(server_session_version.clone());
+        self.iso.set_timeout(self.request_timeout)?;
+
+        // SessionSetup: echo the ServerSessionVersion in a V2 frame, flags 0x34.
+        let sequence = self.next_sequence();
+        let mut request = message::request_header(
+            function::SET_MULTI_VARIABLES,
+            sequence,
+            self.session_id,
+            0x34,
+        );
+        request.extend_from_slice(&message::setup_session_payload(
+            self.session_id,
+            &server_session_version,
+            self.qualifier_form(),
+        ));
+        self.send_frame(&message::encode_frame(version::V2, &request))?;
+        let (_, data) = self.receive_reply(function::SET_MULTI_VARIABLES, sequence)?;
+        let rv = message::return_value(&data[10..])?;
+        if rv != 0 {
+            return Err(Error::ReturnValue {
+                what: "SessionSetup",
+                value: rv,
+            });
+        }
+
+        if self.protocol_version == version::V2 {
+            if !use_tls {
+                return Err(Error::Tls("the PLC reports V2, which requires TLS".into()));
+            }
+            self.with_integrity_id = true;
+            self.integrity_id_read = 0;
+            self.integrity_id_write = 0;
+        }
+        self.connected = true;
+        self.protection_level = self.read_protection_level().ok();
+        if let Some(password) = options.password.as_deref() {
+            self.authenticate(password, options.username.as_deref().unwrap_or(""))?;
+        }
+        Ok(())
+    }
+
+    fn next_sequence(&mut self) -> u16 {
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        sequence
+    }
+
+    /// The object-qualifier form of this session's requests.
+    pub fn qualifier_form(&self) -> QualifierForm {
+        if self.protocol_version == version::V1 {
+            QualifierForm::Fixed
+        } else {
+            QualifierForm::Vlq
+        }
+    }
+
+    fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &mut self.tls {
+            return tls.send(&mut self.iso, frame);
+        }
+        self.iso.send(frame)
+    }
+
+    fn receive_chunk(&mut self) -> Result<Vec<u8>> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &mut self.tls {
+            return tls.receive(&mut self.iso);
+        }
+        self.iso.receive()
+    }
+
+    /// Receives one (possibly fragmented) message: its frame version and data.
+    fn receive_message(&mut self) -> Result<(u8, Vec<u8>)> {
+        loop {
+            match message::assemble(&self.stream)? {
+                Assembled::Complete {
+                    version,
+                    data,
+                    consumed,
+                } => {
+                    self.stream.drain(..consumed);
+                    return Ok((version, data));
+                }
+                Assembled::Incomplete => {
+                    if self.stream.len() > MAX_MESSAGE_BYTES {
+                        return Err(Error::Protocol("reply exceeds 16 MiB".into()));
+                    }
+                    let chunk = match self.receive_chunk() {
+                        Ok(chunk) => chunk,
+                        Err(e) => {
+                            self.connected = false;
+                            return Err(e);
+                        }
+                    };
+                    self.stream.extend_from_slice(&chunk);
+                }
+            }
+        }
+    }
+
+    /// Receives the reply to the request with this function and sequence number,
+    /// passing over skippable SystemEvents, queueing notifications and skipping stale
+    /// replies.
+    fn receive_reply(&mut self, expected_function: u16, sequence: u16) -> Result<(u8, Vec<u8>)> {
+        let mut events = 0;
+        let mut stale = 0;
+        loop {
+            let (frame_version, mut data) = self.receive_message()?;
+            if frame_version == version::SYSTEM_EVENT {
+                events += 1;
+                if !system_event_skippable(&data) || events > MAX_SYSTEM_EVENTS {
+                    self.connected = false;
+                    return Err(Error::Protocol(format!(
+                        "the PLC sent a SystemEvent: {}",
+                        hex(&data)
+                    )));
+                }
+                continue;
+            }
+            if frame_version == version::V3 && !data.is_empty() {
+                // Without a SessionKey nothing verifies the V3 envelope, but the
+                // application data starts after it.
+                let skip = 1 + usize::from(data[0]);
+                if data.len() <= skip {
+                    return Err(Error::Protocol("truncated V3 integrity envelope".into()));
+                }
+                data.drain(..skip);
+            }
+            if data.len() < 10 {
+                return Err(Error::Protocol("reply too short".into()));
+            }
+            if data[0] == message::opcode::NOTIFICATION {
+                if self.notifications.len() < 256 {
+                    self.notifications.push_back(data);
+                }
+                continue;
+            }
+            let (header, _) = message::split_response(&data)?;
+            let distance = sequence.wrapping_sub(header.sequence);
+            if distance != 0 && distance < 0x8000 {
+                stale += 1;
+                if stale > MAX_STALE_REPLIES {
+                    return Err(Error::Protocol("too many stale replies".into()));
+                }
+                continue;
+            }
+            if header.sequence != sequence {
+                return Err(Error::Protocol(format!(
+                    "reply sequence {} does not answer request {}",
+                    header.sequence, sequence
+                )));
+            }
+            if header.function != expected_function && header.function != function::ERROR {
+                return Err(Error::Protocol(format!(
+                    "reply function 0x{:04x} does not answer 0x{expected_function:04x}",
+                    header.function
+                )));
+            }
+            return Ok((frame_version, data));
+        }
+    }
+
+    /// Sends a request and returns the reply payload (after its 10-byte header).
+    /// `integrity_tail` is the number of trailing fill bytes the IntegrityId goes
+    /// before in a V2 session.
+    pub fn request(
+        &mut self,
+        function: u16,
+        payload: &[u8],
+        integrity_tail: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.connected {
+            return Err(Error::NotConnected);
+        }
+        let sequence = self.next_sequence();
+        let flags = if flags_34(function) { 0x34 } else { 0x36 };
+        let mut request = message::request_header(function, sequence, self.session_id, flags);
+        let mut integrity = Vec::new();
+        let read = reads(function);
+        if self.with_integrity_id {
+            let id = if read {
+                self.integrity_id_read
+            } else {
+                self.integrity_id_write
+            };
+            crate::vlq::put_u32(&mut integrity, id);
+        }
+        if !integrity.is_empty() && payload.len() >= integrity_tail {
+            let split = payload.len() - integrity_tail;
+            request.extend_from_slice(&payload[..split]);
+            request.extend_from_slice(&integrity);
+            request.extend_from_slice(&payload[split..]);
+        } else {
+            request.extend_from_slice(&integrity);
+            request.extend_from_slice(payload);
+        }
+        self.send_frame(&message::encode_frame(self.protocol_version, &request))?;
+        if self.with_integrity_id {
+            if read {
+                self.integrity_id_read = self.integrity_id_read.wrapping_add(1);
+            } else {
+                self.integrity_id_write = self.integrity_id_write.wrapping_add(1);
+            }
+        }
+        let (_, data) = self.receive_reply(function, sequence)?;
+        let (header, payload) = message::split_response(&data)?;
+        if header.function == function::ERROR {
+            let value = message::return_value(payload).unwrap_or(0);
+            return Err(Error::ReturnValue {
+                what: "request (generic error reply)",
+                value,
+            });
+        }
+        Ok(payload.to_vec())
+    }
+
+    /// The session id.
+    pub fn session_id(&self) -> u32 {
+        self.session_id
+    }
+
+    /// The subscription container the PLC created with the session.
+    pub fn subscription_container_id(&self) -> u32 {
+        self.subscription_container_id
+    }
+
+    /// The frame version of the session's data requests.
+    pub fn protocol_version(&self) -> u8 {
+        self.protocol_version
+    }
+
+    /// Whether the session runs over TLS.
+    pub fn tls_active(&self) -> bool {
+        #[cfg(feature = "tls")]
+        return self.tls.is_some();
+        #[cfg(not(feature = "tls"))]
+        false
+    }
+
+    /// The SHA-256 of the PLC's TLS certificate, to pin it.
+    #[cfg(feature = "tls")]
+    pub fn peer_certificate_sha256(&self) -> Option<[u8; 32]> {
+        self.tls.as_ref()?.peer_certificate_sha256()
+    }
+
+    /// The protection level the PLC reported last.
+    pub fn protection_level(&self) -> Option<u32> {
+        self.protection_level
+    }
+
+    /// The device string of the ServerSessionVersion (`1;6ES7 512-1CK01-0AB0;V2.9`).
+    pub fn device_string(&self) -> Option<String> {
+        legitimation::session_version_string(self.server_session_version.as_deref()?)
+    }
+
+    /// Whether the session is open.
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Takes the next queued notification (the message from its opcode).
+    pub fn take_notification(&mut self) -> Option<Vec<u8>> {
+        self.notifications.pop_front()
+    }
+
+    /// Reads the session's effective protection level (see [`access_level`]).
+    pub fn read_protection_level(&mut self) -> Result<u32> {
+        let payload =
+            message::get_var_substreamed_payload(self.session_id, ids::EFFECTIVE_PROTECTION_LEVEL);
+        let reply = self.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
+        let level = legitimation::decode_protection_level(&reply).map_err(|e| match e {
+            crate::DecodeError::Remote(value) => Error::ReturnValue {
+                what: "protection level read",
+                value,
+            },
+            other => Error::Decode(other),
+        })?;
+        self.protection_level = Some(level);
+        Ok(level)
+    }
+
+    /// Legitimates with a password (and, for a UMAC login, a user name) over TLS. Does
+    /// nothing when the PLC already grants full access.
+    pub fn authenticate(&mut self, password: &str, username: &str) -> Result<()> {
+        if !self.tls_active() {
+            return Err(Error::Tls("legitimation requires TLS".into()));
+        }
+        let Some(level_before) = self.protection_level else {
+            return Err(Error::Protocol(
+                "the PLC does not report a protection level, so legitimation cannot be verified"
+                    .into(),
+            ));
+        };
+        if level_before <= access_level::FULL_ACCESS || password.is_empty() {
+            return Ok(());
+        }
+        let mode = self
+            .server_session_version
+            .as_deref()
+            .and_then(legitimation::mode_of_session_version)
+            .ok_or_else(|| {
+                Error::Protocol("the PLC firmware does not support legitimation".into())
+            })?;
+        if !username.is_empty() && mode == LegitimationMode::Legacy {
+            return Err(Error::Argument(
+                "the PLC supports only the legacy legitimation, which has no user name".into(),
+            ));
+        }
+        let payload =
+            message::get_var_substreamed_payload(self.session_id, ids::SERVER_SESSION_REQUEST);
+        let reply = self.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
+        let challenge = legitimation::decode_challenge(&reply).map_err(Error::Decode)?;
+        let (address, value) = match mode {
+            LegitimationMode::Legacy => {
+                if challenge.len() != 20 {
+                    return Err(Error::Protocol(format!(
+                        "unexpected legacy challenge length {}",
+                        challenge.len()
+                    )));
+                }
+                let response = crate::crypto::legacy_response(password, &challenge);
+                let mut value = vec![0x10, datatype::USINT];
+                crate::vlq::put_u32(&mut value, response.len() as u32);
+                value.extend_from_slice(&response);
+                (ids::SERVER_SESSION_RESPONSE, value)
+            }
+            LegitimationMode::New => {
+                let secret = self.oms_secret.ok_or_else(|| {
+                    Error::Tls("the new legitimation needs the TLS 1.3 OMS exporter secret".into())
+                })?;
+                if challenge.len() < 16 {
+                    return Err(Error::Protocol(format!(
+                        "unexpected new-mode challenge length {}",
+                        challenge.len()
+                    )));
+                }
+                let response = crate::crypto::new_response(password, username, &challenge, &secret);
+                // The PLC rolls the key after every attempt.
+                self.oms_secret = Some(crate::crypto::sha256(&secret));
+                let mut value = vec![0x00, datatype::BLOB, 0x00];
+                crate::vlq::put_u32(&mut value, response.len() as u32);
+                value.extend_from_slice(&response);
+                (ids::LEGITIMATE, value)
+            }
+        };
+        let payload = message::set_variable_payload(self.session_id, address, &value);
+        let reply = self.request(function::SET_VARIABLE, &payload, 4)?;
+        if let Ok(rv) = message::return_value(&reply) {
+            if crate::crypto::credentials_refused(rv) {
+                return Err(Error::Authentication(format!(
+                    "the PLC refused the password (return value 0x{rv:016X})"
+                )));
+            }
+            if rv != 0 && rv & 0x8000_0000_0000_0000 != 0 {
+                return Err(Error::ReturnValue {
+                    what: "legitimation",
+                    value: rv,
+                });
+            }
+        }
+        let level = self.read_protection_level()?;
+        if level >= level_before {
+            return Err(Error::Authentication(format!(
+                "protection level unchanged at {level}: the password was refused"
+            )));
+        }
+        Ok(())
+    }
+
+    fn plan<T>(
+        &self,
+        items: &[T],
+        payload: impl Fn(&[T]) -> Vec<u8>,
+    ) -> Result<Vec<(usize, usize)>> {
+        let overhead = 4 + 14 + if self.with_integrity_id { 5 } else { 0 } + 4;
+        let fits = |chunk: &[T]| {
+            (self.max_items_per_request == 0 || chunk.len() <= self.max_items_per_request)
+                && (self.max_request_bytes == 0
+                    || payload(chunk).len() + overhead <= self.max_request_bytes)
+        };
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < items.len() {
+            if !fits(&items[start..start + 1]) {
+                return Err(Error::Argument(format!(
+                    "item {start} alone needs more than max_request_bytes={}",
+                    self.max_request_bytes
+                )));
+            }
+            let mut end = start + 1;
+            while end < items.len() && fits(&items[start..end + 1]) {
+                end += 1;
+            }
+            chunks.push((start, end));
+            start = end;
+        }
+        Ok(chunks)
+    }
+
+    /// Reads several variables: one result per address, in order, its value or its PLC
+    /// error. A batch over the request limits is split over several requests.
+    pub fn read_multi(
+        &mut self,
+        addresses: &[ItemAddress],
+    ) -> Result<Vec<std::result::Result<Value, u64>>> {
+        let form = self.qualifier_form();
+        let mut results = Vec::with_capacity(addresses.len());
+        for (start, end) in self.plan(addresses, |chunk| message::read_payload(chunk, form))? {
+            let chunk = &addresses[start..end];
+            let reply = self.request(
+                function::GET_MULTI_VARIABLES,
+                &message::read_payload(chunk, form),
+                4,
+            )?;
+            let reply = message::decode_read_reply(&reply)?;
+            results.extend(reply.results(chunk.len())?);
+        }
+        Ok(results)
+    }
+
+    /// Writes several variables: one result per item, `Ok` or its PLC error. Not atomic
+    /// when split over several requests.
+    pub fn write_multi(
+        &mut self,
+        items: &[(ItemAddress, Value)],
+    ) -> Result<Vec<std::result::Result<(), u64>>> {
+        let form = self.qualifier_form();
+        let build = |chunk: &[(ItemAddress, Value)]| {
+            let (a, v): (Vec<_>, Vec<_>) = chunk.iter().cloned().unzip();
+            message::write_payload(&a, &v, form)
+        };
+        let mut results = Vec::with_capacity(items.len());
+        for (start, end) in self.plan(items, build)? {
+            let chunk = &items[start..end];
+            let reply = self.request(function::SET_MULTI_VARIABLES, &build(chunk), 4)?;
+            let reply = message::decode_write_reply(&reply)?;
+            let mut chunk_results = vec![Ok(()); chunk.len()];
+            for (n, code) in reply.errors {
+                match chunk_results.get_mut((n as usize).wrapping_sub(1)) {
+                    Some(slot) => *slot = Err(code),
+                    None => {
+                        return Err(Error::Protocol(format!(
+                            "write reply names item {n} outside the request"
+                        )))
+                    }
+                }
+            }
+            if reply.return_value != 0 && chunk_results.iter().all(|r| r.is_ok()) {
+                return Err(Error::ReturnValue {
+                    what: "write",
+                    value: reply.return_value,
+                });
+            }
+            results.extend(chunk_results);
+        }
+        Ok(results)
+    }
+
+    fn bytes_of(value: Value) -> Result<Vec<u8>> {
+        match value {
+            Value::Scalar(PValue::Blob { data, .. } | PValue::TypedBlob { data, .. }) => Ok(data),
+            Value::Array { elements, .. } => Ok(elements),
+            other => Ok(other.raw_bytes()),
+        }
+    }
+
+    /// Reads `size` bytes at `start` of data block `db`.
+    pub fn db_read(&mut self, db: u16, start: u32, size: u32) -> Result<Vec<u8>> {
+        self.read_bytes(ItemAddress::db(db, start, size))
+    }
+
+    /// Reads several data-block ranges; each result is the bytes or the PLC error.
+    pub fn db_read_multi(
+        &mut self,
+        ranges: &[DbRange],
+    ) -> Result<Vec<std::result::Result<Vec<u8>, u64>>> {
+        let addresses: Vec<_> = ranges
+            .iter()
+            .map(|r| ItemAddress::db(r.db, r.start, r.size))
+            .collect();
+        self.read_multi(&addresses)?
+            .into_iter()
+            .map(|r| match r {
+                Ok(v) => Self::bytes_of(v).map(Ok),
+                Err(code) => Ok(Err(code)),
+            })
+            .collect()
+    }
+
+    /// Writes bytes at `start` of data block `db`.
+    pub fn db_write(&mut self, db: u16, start: u32, data: &[u8]) -> Result<()> {
+        self.write_bytes(ItemAddress::db(db, start, data.len() as u32), data)
+    }
+
+    /// Writes several data-block ranges; each result is `Ok` or the PLC error.
+    pub fn db_write_multi(
+        &mut self,
+        items: &[(u16, u32, Vec<u8>)],
+    ) -> Result<Vec<std::result::Result<(), u64>>> {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(db, start, data)| {
+                (
+                    ItemAddress::db(*db, *start, data.len() as u32),
+                    Value::Scalar(PValue::Blob {
+                        root: 0,
+                        data: data.clone(),
+                    }),
+                )
+            })
+            .collect();
+        self.write_multi(&items)
+    }
+
+    /// Reads `size` bytes of the inputs (I), outputs (Q) or markers (M): access area
+    /// [`ids::NATIVE_THE_I_AREA`], [`ids::NATIVE_THE_Q_AREA`] or [`ids::NATIVE_THE_M_AREA`].
+    pub fn area_read(&mut self, area: u32, start: u32, size: u32) -> Result<Vec<u8>> {
+        self.read_bytes(ItemAddress::area(area, start, size))
+    }
+
+    /// Writes bytes to the inputs, outputs or markers.
+    pub fn area_write(&mut self, area: u32, start: u32, data: &[u8]) -> Result<()> {
+        self.write_bytes(ItemAddress::area(area, start, data.len() as u32), data)
+    }
+
+    fn read_bytes(&mut self, address: ItemAddress) -> Result<Vec<u8>> {
+        match self.read_multi(&[address])?.pop() {
+            Some(Ok(value)) => Self::bytes_of(value),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("read returned no result".into())),
+        }
+    }
+
+    fn write_bytes(&mut self, address: ItemAddress, data: &[u8]) -> Result<()> {
+        let value = Value::Scalar(PValue::Blob {
+            root: 0,
+            data: data.to_vec(),
+        });
+        match self.write_multi(&[(address, value)])?.pop() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("write returned no result".into())),
+        }
+    }
+
+    /// Reads one variable by its access area and LID path, the way to reach members of
+    /// an optimized data block.
+    pub fn read_symbolic(&mut self, access_area: u32, lids: &[u32]) -> Result<Value> {
+        match self
+            .read_multi(&[ItemAddress::symbolic(access_area, lids.to_vec())])?
+            .pop()
+        {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("read returned no result".into())),
+        }
+    }
+
+    /// Writes one variable by its access area and LID path. The value's datatype must
+    /// be the variable's.
+    pub fn write_symbolic(&mut self, access_area: u32, lids: &[u32], value: Value) -> Result<()> {
+        match self
+            .write_multi(&[(ItemAddress::symbolic(access_area, lids.to_vec()), value)])?
+            .pop()
+        {
+            Some(Ok(())) => Ok(()),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("write returned no result".into())),
+        }
+    }
+
+    /// EXPLOREs an object for the given attributes of its children (all when empty) and
+    /// returns the object trees of the reply.
+    pub fn explore(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Vec<Vec<Item>>> {
+        let reply = self.request(
+            function::EXPLORE,
+            &message::explore_payload(explore_id, attributes),
+            5,
+        )?;
+        message::explore_trees(&reply).map_err(|e| match e {
+            crate::DecodeError::Remote(value) => Error::ReturnValue {
+                what: "EXPLORE",
+                value,
+            },
+            other => Error::Decode(other),
+        })
+    }
+
+    /// The data blocks of the PLC program.
+    pub fn list_datablocks(&mut self) -> Result<Vec<DataBlock>> {
+        let trees = self.explore(
+            ids::THE_PLC_PROGRAM,
+            &[ids::OBJECT_VARIABLE_TYPE_NAME, ids::BLOCK_NUMBER],
+        )?;
+        let mut out = Vec::new();
+        for items in &trees {
+            collect_datablocks(items, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// The type objects of the type-information container: relation id, vartypes and
+    /// names of their members.
+    pub fn type_information(&mut self) -> Result<Vec<TypeObject>> {
+        let trees = self.explore(ids::TYPE_INFO_CONTAINER, &[])?;
+        let mut out = Vec::new();
+        for items in &trees {
+            collect_type_objects(items, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// Closes the session (DeleteObject) and the connection.
+    pub fn disconnect(&mut self) {
+        if self.connected && self.session_id != 0 {
+            let sequence = self.next_sequence();
+            let mut request =
+                message::request_header(function::DELETE_OBJECT, sequence, self.session_id, 0x34);
+            request.extend_from_slice(&[0, 0, 0, 0]);
+            let frame = message::encode_frame(self.protocol_version, &request);
+            if self.send_frame(&frame).is_ok() {
+                let _ = self.iso.set_timeout(Duration::from_millis(500));
+                let _ = self.receive_reply(function::DELETE_OBJECT, sequence);
+            }
+        }
+        self.connected = false;
+        self.iso.close();
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.connected {
+            self.disconnect();
+        }
+    }
+}
+
+/// A type object of the type-information container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeObject {
+    pub relation_id: u32,
+    pub vartypes: Vec<VartypeElement>,
+    pub names: Vec<String>,
+}
+
+fn name_text(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// A block name: UTF-16BE when it contains a zero byte (the emulator), one byte per
+/// character otherwise (an S7-1500), as s7commplus decides.
+fn block_name(raw: &[u8]) -> String {
+    let text = if raw.contains(&0) {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        raw.iter().map(|&b| char::from(b)).collect()
+    };
+    text.trim_end_matches('\0').to_string()
+}
+
+fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
+    // (depth of the block, relation id, name, number)
+    let mut current: Option<(usize, u32, String, u32)> = None;
+    let mut depth = 0usize;
+    for item in items {
+        match item {
+            Item::ObjectStart {
+                relation_id,
+                class_id,
+                ..
+            } => {
+                depth += 1;
+                if *class_id == ids::DB_CLASS && current.is_none() {
+                    current = Some((depth, *relation_id, String::new(), 0));
+                }
+            }
+            Item::Attribute(id, Value::Scalar(value)) => {
+                if let Some((level, _, name, number)) = &mut current {
+                    if *level == depth {
+                        match (*id, value) {
+                            (ids::OBJECT_VARIABLE_TYPE_NAME, PValue::WString(text)) => {
+                                *name = block_name(text)
+                            }
+                            (ids::BLOCK_NUMBER, PValue::UDInt(n)) => *number = *n,
+                            // a CPU 1512SP F-1 PN FW V2.6 sends the number as a UINT
+                            (ids::BLOCK_NUMBER, PValue::UInt(n)) => *number = u32::from(*n),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Item::ObjectEnd => {
+                if let Some((level, relation_id, name, number)) = current.take() {
+                    if level == depth {
+                        out.push(DataBlock {
+                            relation_id,
+                            name,
+                            number,
+                        });
+                    } else {
+                        current = Some((level, relation_id, name, number));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
+    let mut stack: Vec<TypeObject> = Vec::new();
+    for item in items {
+        match item {
+            Item::ObjectStart { relation_id, .. } => stack.push(TypeObject {
+                relation_id: *relation_id,
+                vartypes: Vec::new(),
+                names: Vec::new(),
+            }),
+            Item::Vartypes(list) => {
+                if let Some(top) = stack.last_mut() {
+                    top.vartypes = list.elements().cloned().collect();
+                }
+            }
+            Item::Varnames(list) => {
+                if let Some(top) = stack.last_mut() {
+                    top.names = list.elements().map(|n| name_text(n)).collect();
+                }
+            }
+            Item::ObjectEnd => {
+                if let Some(top) = stack.pop() {
+                    if !top.vartypes.is_empty() {
+                        out.push(top);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a notification message (from its opcode) as a data-change notification.
+pub fn parse_notification(message: &[u8]) -> Result<crate::notification::Notification> {
+    Ok(crate::notification::decode(&mut Cursor::new(message))?)
+}

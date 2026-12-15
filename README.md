@@ -44,11 +44,13 @@ Reports from real controllers are very welcome. On an isolated test PLC, run:
 cargo install s7commplus-rust
 s7commplus-cli 192.168.0.10 102 acceptance            # read-only
 s7commplus-cli --tls 192.168.0.10 102 acceptance      # PLCs with secure communication
+s7commplus-cli 192.168.0.10 102 acceptance --subscriptions   # also create and delete subscriptions
 s7commplus-cli --password '…' 192.168.0.10 102 acceptance 2:0   # also invert, check and restore DB2.DBB0
 ```
 
 It prints a Markdown table to paste into an issue: the PLC's model and firmware, without its address or
-serial number. Give `DB:OFFSET` only for a byte that is safe to change.
+serial number. By default it only reads and creates nothing on the PLC. Give `DB:OFFSET` only for a byte
+that is safe to change.
 
 ## Related projects
 

@@ -1,5 +1,5 @@
 //! Frames, message headers and the request payloads of a session, following
-//! lean-s7commplus `Frame.lean`, `Message.lean`, `Fragments.lean`, `Session.lean`,
+//! s7commplus-lean `Frame.lean`, `Message.lean`, `Fragments.lean`, `Session.lean`,
 //! `Access.lean` and `Write.lean` (s7commplus `_session_core.py`, `client.py`).
 
 use crate::cursor::Cursor;
@@ -164,7 +164,7 @@ pub const MAX_FRAGMENTS: usize = 4096;
 
 /// Looks for one complete (possibly fragmented) message at the start of `stream`: a
 /// fragment is a header and its data; four bytes equal to the trailer end the message,
-/// anything else must be the next fragment's header (lean-s7commplus `Fragments.lean`).
+/// anything else must be the next fragment's header (s7commplus-lean `Fragments.lean`).
 pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
     let mut offset = 0;
     let mut data = Vec::new();

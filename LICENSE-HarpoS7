@@ -1,5 +1,5 @@
 The session_key module (src/session_key/) is a Rust port of HarpoS7 by bonk-dev,
-via the Python s7commplus package and lean-s7commplus.
+via the Python s7commplus package and s7commplus-lean.
 https://github.com/bonk-dev/HarpoS7
 
 Copyright © 2024 bonk

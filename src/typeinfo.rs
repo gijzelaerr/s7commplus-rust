@@ -1,4 +1,4 @@
-//! Vartype and varname lists of type-information objects, following lean-s7commplus
+//! Vartype and varname lists of type-information objects, following s7commplus-lean
 //! `TypeInfo.lean` (s7commplus `typeinfo.py`).
 //!
 //! Both are blocked lists: blocks that each start with a big-endian 16-bit length, closed

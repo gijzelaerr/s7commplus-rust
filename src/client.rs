@@ -3,7 +3,7 @@
 //!
 //! The order of the handshake and the request layouts follow s7commplus
 //! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
-//! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
+//! s7commplus-lean (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
 use crate::block_properties::{self, BlockProperties};
 use crate::browse::{self, VarInfo};

@@ -104,7 +104,7 @@ fn s7_1200_device_strings() {
     assert!(!is_s7_1200("1;6ES7 SIM-01200-VPLC ;V4.2"));
 }
 
-/// Corpus case alarm-002 (lean-s7commplus conformance/v1), with the fields
+/// Corpus case alarm-002 (s7commplus-lean conformance/v1), with the fields
 /// s7commplus `parse_alarm_notification` reports for it.
 #[test]
 fn alarm_notification_fields() {

@@ -66,7 +66,7 @@ SESSION_KEY = derive_session_key(KEY2, CHALLENGE)
 
 class SessionKeyServer(S7CommPlusServer):
     """The emulator in SessionKey mode, with the ServerSessionVersion struct id as a
-    4-byte word as a real CPU 1214C writes it (lean-s7commplus
+    4-byte word as a real CPU 1214C writes it (s7commplus-lean
     integration/sessionkey_emulator.py, s7commplus#136 and #151)."""
 
     @staticmethod

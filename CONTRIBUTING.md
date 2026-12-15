@@ -15,16 +15,16 @@ package at the commit in `S7COMMPLUS_PIN`:
 pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus-python@$(cat S7COMMPLUS_PIN)"
 ```
 
-The codecs must also pass the lean-s7commplus conformance corpus at the commit in `CORPUS_PIN`, for
+The codecs must also pass the s7commplus-lean conformance corpus at the commit in `CORPUS_PIN`, for
 the decoder kinds listed in `CORPUS_KINDS`:
 
 ```console
-git clone https://github.com/gijzelaerr/lean-s7commplus .corpus && git -C .corpus checkout "$(cat CORPUS_PIN)"
+git clone https://github.com/gijzelaerr/s7commplus-lean .corpus && git -C .corpus checkout "$(cat CORPUS_PIN)"
 python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" target/release/s7commplus-decode-oracle
 ```
 
 A scheduled workflow opens a pull request when the corpus changes. A protocol bug is fixed first as a
-corpus case in lean-s7commplus, so it fails here, in the other ports and in the Python package until each
+corpus case in s7commplus-lean, so it fails here, in the other ports and in the Python package until each
 of them is fixed.
 
 ## Releasing

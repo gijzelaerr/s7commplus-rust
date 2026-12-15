@@ -1,4 +1,4 @@
-//! Alarm notifications, following lean-s7commplus `Alarm.lean`
+//! Alarm notifications, following s7commplus-lean `Alarm.lean`
 //! (s7commplus `alarm.parse_alarm_notification`).
 
 use crate::DecodeError;

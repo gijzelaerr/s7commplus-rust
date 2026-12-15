@@ -3,7 +3,7 @@
 //! 248-byte answer to the password legitimation challenge. S7-PLCSIM's family 03 is in
 //! [`plcsim`].
 //!
-//! Ported from s7commplus `v1_session_key/` and lean-s7commplus `Blob.lean`,
+//! Ported from s7commplus `v1_session_key/` and s7commplus-lean `Blob.lean`,
 //! `KeyDerivation.lean` and `SessionKey.lean`. Those port bonk-dev/HarpoS7
 //! (MIT, Copyright © 2024 bonk; see `LICENSE-HarpoS7` in this repository).
 //! Everything is checked against s7commplus with known-answer vectors

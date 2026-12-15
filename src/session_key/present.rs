@@ -1,6 +1,6 @@
 //! PRESENT-80 as HarpoS7's Monolith9 uses it: the standard S-box and P-layer with 31
 //! rounds on byte-reversed blocks, and three fixed deviations in the key schedule.
-//! Follows s7commplus `v1_session_key/real_plc/present.py` and lean-s7commplus `Blob.lean`.
+//! Follows s7commplus `v1_session_key/real_plc/present.py` and s7commplus-lean `Blob.lean`.
 
 const SBOX: [u8; 16] = [
     0xc, 0x5, 0x6, 0xb, 0x9, 0x0, 0xa, 0xd, 0x3, 0xe, 0xf, 0x8, 0x4, 0x7, 0x1, 0x2,

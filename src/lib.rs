@@ -19,6 +19,7 @@ pub mod comments;
 pub mod crypto;
 pub mod cursor;
 pub mod device;
+pub mod devices;
 #[cfg(feature = "std")]
 pub mod error;
 pub mod legitimation;
@@ -26,6 +27,7 @@ pub mod message;
 pub mod notification;
 pub mod program;
 pub mod pvalue;
+pub mod session;
 pub mod subscription;
 #[cfg(feature = "tls")]
 pub mod tls;

@@ -34,6 +34,7 @@ pub mod datatype {
     pub const BLOB: u8 = 0x14;
     pub const WSTRING: u8 = 0x15;
     pub const STRUCT: u8 = 0x17;
+    pub const S7STRING: u8 = 0x19;
 }
 
 /// A scalar value.

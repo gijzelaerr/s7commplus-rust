@@ -51,6 +51,9 @@ pub struct ConnectOptions {
     pub max_items_per_request: usize,
     /// Largest request frame a multi-item read or write sends (0: no limit).
     pub max_request_bytes: usize,
+    /// Whether a read that finds the connection lost reconnects and runs once more
+    /// ([`Client::set_auto_reconnect`]).
+    pub auto_reconnect: bool,
 }
 
 impl Default for ConnectOptions {
@@ -66,9 +69,16 @@ impl Default for ConnectOptions {
             remote_tsap: REMOTE_TSAP.to_vec(),
             max_items_per_request: 50,
             max_request_bytes: 900,
+            auto_reconnect: false,
         }
     }
 }
+
+/// A function called with every notification routed to a data subscription.
+pub type SubscriptionCallback = Box<dyn FnMut(&SubscriptionNotification) + Send>;
+
+/// The least time between two automatic reconnects.
+const AUTO_RECONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Protection levels as the PLC reports them; lower is more privileged.
 pub mod access_level {
@@ -117,6 +127,9 @@ pub struct Client {
     integrity_id_read: u32,
     integrity_id_write: u32,
     server_session_version: Option<Vec<u8>>,
+    /// ServerSession.Role and .Roles of the CreateObject reply.
+    session_role: Option<u32>,
+    session_roles: Option<u32>,
     protection_level: Option<u32>,
     oms_secret: Option<[u8; 32]>,
     request_timeout: Duration,
@@ -144,6 +157,15 @@ pub struct Client {
     options: ConnectOptions,
     /// Reconnects so far.
     generation: u64,
+    /// Callbacks of data subscriptions, with the ids that remove them.
+    subscription_callbacks: BTreeMap<u32, Vec<(u64, SubscriptionCallback)>>,
+    next_callback_id: u64,
+    auto_reconnect: bool,
+    /// Set while an auto-reconnecting read runs, so a nested one does not retry too.
+    retrying: bool,
+    last_auto_reconnect: Option<Instant>,
+    /// Set by [`Client::disconnect`]: an auto-reconnecting read then fails.
+    closed: bool,
     /// Data subscriptions live when the previous session ended, for `resubscribe`.
     lost_subscriptions: Vec<(u32, Vec<SubscriptionItem>, SubscriptionSettings)>,
     /// Most items per multi-item request.
@@ -217,6 +239,8 @@ impl Client {
             integrity_id_read: 0,
             integrity_id_write: 0,
             server_session_version: None,
+            session_role: None,
+            session_roles: None,
             protection_level: None,
             oms_secret: None,
             request_timeout: options.request_timeout,
@@ -232,6 +256,12 @@ impl Client {
             host: host.to_string(),
             options: options.clone(),
             generation: 0,
+            subscription_callbacks: BTreeMap::new(),
+            next_callback_id: 0,
+            auto_reconnect: options.auto_reconnect,
+            retrying: false,
+            last_auto_reconnect: None,
+            closed: false,
             lost_subscriptions: Vec::new(),
             change_counter: 1,
             relation_id: subscription::FIRST_RELATION_ID,
@@ -299,6 +329,8 @@ impl Client {
         })?;
         self.session_id = reply.session_id;
         self.subscription_container_id = reply.subscription_container_id;
+        self.session_role = reply.role;
+        self.session_roles = reply.roles;
         self.protocol_version = frame_version;
         if use_tls {
             // After CreateObject, data PDUs over TLS use V2 frames.
@@ -605,6 +637,39 @@ impl Client {
         legitimation::session_version_string(self.server_session_version.as_deref()?)
     }
 
+    /// Order number, firmware and module name from the device string of the
+    /// ServerSessionVersion; no request is sent.
+    pub fn device_info(&self) -> Option<crate::devices::DeviceInfo> {
+        crate::devices::parse_device_string(&self.device_string()?)
+    }
+
+    /// (SystemOMS, ProjectOMS) of the session: SystemOMS is the OMS session version
+    /// (64..448, V1..V7), ProjectOMS that of the loaded project, where 0 means none is
+    /// loaded and `None` that the PLC did not say. `None` when the ServerSessionVersion
+    /// carries no SystemOMS.
+    pub fn session_oms_version(&self) -> Option<(u32, Option<u32>)> {
+        crate::session::oms_version(self.server_session_version.as_deref()?)
+    }
+
+    /// Whether the PLC advertised a secured session (ServerSession.Role bit
+    /// 0x20000000, seen on SessionKey PLCs in TIA Portal captures; not verified on a
+    /// live PLC). `false` when it sent no role.
+    pub fn secured_session(&self) -> bool {
+        self.session_role
+            .is_some_and(|role| role & crate::session::ROLE_SECURED_BIT != 0)
+    }
+
+    /// ServerSession.Role (attribute 299), when the PLC sent it.
+    pub fn server_session_role(&self) -> Option<u32> {
+        self.session_role
+    }
+
+    /// ServerSession.Roles (attribute 305): the mask of every role the session may
+    /// take, its bits not decoded; `None` when the PLC did not send it.
+    pub fn server_session_roles(&self) -> Option<u32> {
+        self.session_roles
+    }
+
     /// Whether the session is open.
     pub fn is_connected(&self) -> bool {
         self.connected
@@ -755,19 +820,21 @@ impl Client {
         &mut self,
         addresses: &[ItemAddress],
     ) -> Result<Vec<std::result::Result<Value, u64>>> {
-        let form = self.qualifier_form();
-        let mut results = Vec::with_capacity(addresses.len());
-        for (start, end) in self.plan(addresses, |chunk| message::read_payload(chunk, form))? {
-            let chunk = &addresses[start..end];
-            let reply = self.request(
-                function::GET_MULTI_VARIABLES,
-                &message::read_payload(chunk, form),
-                4,
-            )?;
-            let reply = message::decode_read_reply(&reply)?;
-            results.extend(reply.results(chunk.len())?);
-        }
-        Ok(results)
+        self.retry_read(|this| {
+            let form = this.qualifier_form();
+            let mut results = Vec::with_capacity(addresses.len());
+            for (start, end) in this.plan(addresses, |chunk| message::read_payload(chunk, form))? {
+                let chunk = &addresses[start..end];
+                let reply = this.request(
+                    function::GET_MULTI_VARIABLES,
+                    &message::read_payload(chunk, form),
+                    4,
+                )?;
+                let reply = message::decode_read_reply(&reply)?;
+                results.extend(reply.results(chunk.len())?);
+            }
+            Ok(results)
+        })
     }
 
     /// Writes several variables: one result per item, `Ok` or its PLC error. Not atomic
@@ -818,7 +885,7 @@ impl Client {
 
     /// Reads `size` bytes at `start` of data block `db`.
     pub fn db_read(&mut self, db: u16, start: u32, size: u32) -> Result<Vec<u8>> {
-        self.read_bytes(ItemAddress::db(db, start, size))
+        self.retry_read(|this| this.read_bytes(ItemAddress::db(db, start, size)))
     }
 
     /// Reads several data-block ranges; each result is the bytes or the PLC error.
@@ -826,17 +893,19 @@ impl Client {
         &mut self,
         ranges: &[DbRange],
     ) -> Result<Vec<std::result::Result<Vec<u8>, u64>>> {
-        let addresses: Vec<_> = ranges
-            .iter()
-            .map(|r| ItemAddress::db(r.db, r.start, r.size))
-            .collect();
-        self.read_multi(&addresses)?
-            .into_iter()
-            .map(|r| match r {
-                Ok(v) => Self::bytes_of(v).map(Ok),
-                Err(code) => Ok(Err(code)),
-            })
-            .collect()
+        self.retry_read(|this| {
+            let addresses: Vec<_> = ranges
+                .iter()
+                .map(|r| ItemAddress::db(r.db, r.start, r.size))
+                .collect();
+            this.read_multi(&addresses)?
+                .into_iter()
+                .map(|r| match r {
+                    Ok(v) => Self::bytes_of(v).map(Ok),
+                    Err(code) => Ok(Err(code)),
+                })
+                .collect()
+        })
     }
 
     /// Writes bytes at `start` of data block `db`.
@@ -867,7 +936,7 @@ impl Client {
     /// Reads `size` bytes of the inputs (I), outputs (Q) or markers (M): access area
     /// [`ids::NATIVE_THE_I_AREA`], [`ids::NATIVE_THE_Q_AREA`] or [`ids::NATIVE_THE_M_AREA`].
     pub fn area_read(&mut self, area: u32, start: u32, size: u32) -> Result<Vec<u8>> {
-        self.read_bytes(ItemAddress::area(area, start, size))
+        self.retry_read(|this| this.read_bytes(ItemAddress::area(area, start, size)))
     }
 
     /// Writes bytes to the inputs, outputs or markers.
@@ -898,14 +967,16 @@ impl Client {
     /// Reads one variable by its access area and LID path, the way to reach members of
     /// an optimized data block.
     pub fn read_symbolic(&mut self, access_area: u32, lids: &[u32]) -> Result<Value> {
-        match self
-            .read_multi(&[ItemAddress::symbolic(access_area, lids.to_vec())])?
-            .pop()
-        {
-            Some(Ok(value)) => Ok(value),
-            Some(Err(code)) => Err(Error::Item(code)),
-            None => Err(Error::Protocol("read returned no result".into())),
-        }
+        self.retry_read(|this| {
+            match this
+                .read_multi(&[ItemAddress::symbolic(access_area, lids.to_vec())])?
+                .pop()
+            {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(code)) => Err(Error::Item(code)),
+                None => Err(Error::Protocol("read returned no result".into())),
+            }
+        })
     }
 
     /// Writes one variable by its access area and LID path. The value's datatype must
@@ -1063,6 +1134,7 @@ impl Client {
             }
         }
         self.connected = false;
+        self.closed = true;
         self.iso.close();
     }
 }
@@ -1156,7 +1228,7 @@ impl Client {
     /// step that loses the connection reconnects ([`Client::reconnect`]) and runs again,
     /// once.
     pub fn browse(&mut self) -> Result<Vec<VarInfo>> {
-        Ok(self.browse_layout()?.0)
+        self.retry_read(|this| Ok(this.browse_layout()?.0))
     }
 
     /// [`Client::browse`], also returning the data-block list and the type-info
@@ -1209,7 +1281,11 @@ impl Client {
     fn with_reconnect<T>(&mut self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
         match op(self) {
             Err(Error::Io(_)) => {
-                self.reconnect()?;
+                let result = self.reconnect();
+                // counts as an automatic attempt, so an auto-reconnecting browse does
+                // not try again at once
+                self.last_auto_reconnect = Some(Instant::now());
+                result?;
                 op(self)
             }
             other => other,
@@ -1262,8 +1338,77 @@ impl Client {
         fresh.max_items_per_request = self.max_items_per_request;
         fresh.max_request_bytes = self.max_request_bytes;
         fresh.generation = self.generation + 1;
+        fresh.auto_reconnect = self.auto_reconnect;
+        fresh.retrying = self.retrying;
+        fresh.last_auto_reconnect = self.last_auto_reconnect;
         *self = fresh;
         Ok(())
+    }
+
+    /// Whether a read that finds the connection lost reconnects and runs once more
+    /// (set by [`ConnectOptions::auto_reconnect`]; a change outlasts reconnects).
+    pub fn auto_reconnect(&self) -> bool {
+        self.auto_reconnect
+    }
+
+    /// Turns auto-reconnect on or off. It retries the reads only (`db_read`,
+    /// `db_read_multi`, `read_multi`, `area_read`, `read_symbolic`, `read_tag(s)`,
+    /// `read_value(s)`, `get_cpu_state`, `get_plc_time`, `read_identification`,
+    /// `browse`), once, after a lost connection ([`Error::Io`] or [`Error::NotConnected`]
+    /// after a timeout closed the session). A write is never retried: it may have been
+    /// applied. It stands down while data or alarm subscriptions depend on the session,
+    /// does not reconnect within a second of its last attempt, and not after
+    /// [`Client::disconnect`].
+    pub fn set_auto_reconnect(&mut self, enabled: bool) {
+        self.auto_reconnect = enabled;
+    }
+
+    /// Runs the read `op`, and when auto-reconnect is on and it lost the connection,
+    /// reconnects and runs it once more. Only the outermost read retries.
+    fn retry_read<T>(&mut self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
+        if !self.auto_reconnect || self.retrying {
+            return op(self);
+        }
+        self.retrying = true;
+        let result = match op(self) {
+            Err(e @ (Error::Io(_) | Error::NotConnected)) => {
+                match self.recover_dropped_connection(e) {
+                    Ok(()) => op(self),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
+        self.retrying = false;
+        result
+    }
+
+    /// Reconnects for the retry of an auto-reconnecting read, or gives back why not.
+    fn recover_dropped_connection(&mut self, lost: Error) -> Result<()> {
+        if self.closed && !self.connected {
+            return Err(lost);
+        }
+        if !self.subscriptions.ids().is_empty()
+            || !self.lost_subscriptions.is_empty()
+            || !self.alarm_subscriptions.is_empty()
+        {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection lost while data or alarm subscriptions depend on the session; \
+                 auto-reconnect does not rebuild it silently: call reconnect(), then \
+                 resubscribe() (or forget_lost_subscriptions()) and create alarm subscriptions again",
+            )));
+        }
+        if self
+            .last_auto_reconnect
+            .is_some_and(|last| last.elapsed() < AUTO_RECONNECT_MIN_INTERVAL)
+        {
+            return Err(lost);
+        }
+        self.last_auto_reconnect = Some(Instant::now());
+        let result = self.reconnect();
+        self.last_auto_reconnect = Some(Instant::now());
+        result
     }
 
     /// How many times the client has reconnected; a change means a new session.
@@ -1421,25 +1566,27 @@ impl Client {
     /// Reads tags by name: one result per name, in order, its raw bytes or the PLC's
     /// error. A batch over the request limits is split over several requests.
     pub fn read_tags(&mut self, names: &[&str]) -> Result<Vec<std::result::Result<Vec<u8>, u64>>> {
-        let tags = names
-            .iter()
-            .map(|name| self.resolve_tag(name))
-            .collect::<Result<Vec<_>>>()?;
-        let addresses: Vec<ItemAddress> = tags.iter().map(SymbolicTag::address).collect();
-        Ok(self
-            .read_multi(&addresses)?
-            .into_iter()
-            .map(|r| r.map(|v| v.raw_bytes()))
-            .collect())
+        self.retry_read(|this| {
+            let tags = names
+                .iter()
+                .map(|name| this.resolve_tag(name))
+                .collect::<Result<Vec<_>>>()?;
+            let addresses: Vec<ItemAddress> = tags.iter().map(SymbolicTag::address).collect();
+            Ok(this
+                .read_multi(&addresses)?
+                .into_iter()
+                .map(|r| r.map(|v| v.raw_bytes()))
+                .collect())
+        })
     }
 
     /// Reads one tag's raw bytes by name.
     pub fn read_tag(&mut self, name: &str) -> Result<Vec<u8>> {
-        match self.read_tags(&[name])?.pop() {
+        self.retry_read(|this| match this.read_tags(&[name])?.pop() {
             Some(Ok(raw)) => Ok(raw),
             Some(Err(code)) => Err(Error::Item(code)),
             None => Err(Error::Protocol("read returned no result".into())),
-        }
+        })
     }
 
     /// Writes tags by name: one result per item, `Ok` or the PLC's error. Each value is
@@ -1495,38 +1642,42 @@ impl Client {
     /// a [`TagValue::Struct`] or [`TagValue::Array`] built from all its leaves, read as
     /// one batch. A DTL gives a [`TagValue::DateTime`].
     pub fn read_value(&mut self, name: &str) -> Result<TagValue> {
-        Ok(self.read_values(&[name])?.remove(0))
+        self.retry_read(|this| Ok(this.read_values(&[name])?.remove(0)))
     }
 
     /// Reads several tags, structs or arrays as one batch of leaves; see
     /// [`Client::read_value`]. A leaf the PLC refuses fails the call ([`Error::Item`]).
     pub fn read_values(&mut self, names: &[&str]) -> Result<Vec<TagValue>> {
-        let plans = self.value_plans(names)?;
-        let addresses: Vec<ItemAddress> = plans
-            .iter()
-            .flat_map(|(_, _, tags)| tags.iter().map(SymbolicTag::address))
-            .collect();
-        let mut results = self.read_multi(&addresses)?.into_iter();
-        let mut out = Vec::with_capacity(plans.len());
-        for (name, leaf, tags) in plans {
-            let mut leaves = Vec::with_capacity(tags.len());
-            for tag in tags {
-                match results.next() {
-                    Some(Ok(value)) => {
-                        let decoded = tag.decode_value(&value.raw_bytes());
-                        leaves.push((tag.name, decoded));
+        self.retry_read(|this| {
+            let plans = this.value_plans(names)?;
+            let addresses: Vec<ItemAddress> = plans
+                .iter()
+                .flat_map(|(_, _, tags)| tags.iter().map(SymbolicTag::address))
+                .collect();
+            let mut results = this.read_multi(&addresses)?.into_iter();
+            let mut out = Vec::with_capacity(plans.len());
+            for (name, leaf, tags) in plans {
+                let mut leaves = Vec::with_capacity(tags.len());
+                for tag in tags {
+                    match results.next() {
+                        Some(Ok(value)) => {
+                            let decoded = tag.decode_value(&value.raw_bytes());
+                            leaves.push((tag.name, decoded));
+                        }
+                        Some(Err(code)) => return Err(Error::Item(code)),
+                        None => {
+                            return Err(Error::Protocol("read returned too few results".into()))
+                        }
                     }
-                    Some(Err(code)) => return Err(Error::Item(code)),
-                    None => return Err(Error::Protocol("read returned too few results".into())),
                 }
+                out.push(if leaf {
+                    leaves.remove(0).1
+                } else {
+                    values::assemble(&name, leaves).map_err(|e| Error::Protocol(e.to_string()))?
+                });
             }
-            out.push(if leaf {
-                leaves.remove(0).1
-            } else {
-                values::assemble(&name, leaves).map_err(|e| Error::Protocol(e.to_string()))?
-            });
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Writes a [`TagValue`] to a tag, struct or array by name. Takes what
@@ -1589,8 +1740,10 @@ impl Client {
 impl Client {
     /// The CPU's operating state.
     pub fn get_cpu_state(&mut self) -> Result<CpuState> {
-        let reply = self.request(function::EXPLORE, &device::cpu_state_payload(), 5)?;
-        Ok(device::cpu_state_from_explore(&reply)?)
+        self.retry_read(|this| {
+            let reply = this.request(function::EXPLORE, &device::cpu_state_payload(), 5)?;
+            Ok(device::cpu_state_from_explore(&reply)?)
+        })
     }
 
     /// Sends an operating-state request and returns the PLC's return value without
@@ -1666,7 +1819,7 @@ impl Client {
 
     /// The PLC clock (UTC).
     pub fn get_plc_time(&mut self) -> Result<SystemTime> {
-        Ok(UNIX_EPOCH + Duration::from_nanos(self.get_plc_time_ns()?))
+        self.retry_read(|this| Ok(UNIX_EPOCH + Duration::from_nanos(this.get_plc_time_ns()?)))
     }
 
     /// Sets the PLC clock, in nanoseconds since 1970 UTC.
@@ -1698,12 +1851,14 @@ impl Client {
     /// The CPU's I&M records and module name; a read the PLC refuses leaves its
     /// fields `None`.
     pub fn read_identification(&mut self) -> Result<PlcIdentification> {
-        let mut identification = PlcIdentification::default();
-        for (key, payload) in device::identification_reads() {
-            let reply = self.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
-            device::add_identification_reply(&mut identification, key, &reply)?;
-        }
-        Ok(identification)
+        self.retry_read(|this| {
+            let mut identification = PlcIdentification::default();
+            for (key, payload) in device::identification_reads() {
+                let reply = this.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
+                device::add_identification_reply(&mut identification, key, &reply)?;
+            }
+            Ok(identification)
+        })
     }
 }
 
@@ -1842,6 +1997,7 @@ impl Client {
         let payload = subscription::delete_object_payload(subscription_id, self.qualifier_form());
         self.request(function::DELETE_OBJECT, &payload, 4)?;
         self.subscriptions.unregister(subscription_id);
+        self.subscription_callbacks.remove(&subscription_id);
         Ok(())
     }
 
@@ -1857,9 +2013,15 @@ impl Client {
         let Ok(notification) = parse_notification(message) else {
             return Ok(()); // not a data notification this client can read
         };
-        let (matched, credit) = self
-            .subscriptions
-            .route(SubscriptionNotification::from(&notification));
+        let routed = SubscriptionNotification::from(&notification);
+        let callbacks = self.subscription_callbacks.get_mut(&routed.subscription_id);
+        let copy = callbacks.as_ref().map(|_| routed.clone());
+        let (matched, credit) = self.subscriptions.route(routed);
+        if let (true, Some(n), Some(callbacks)) = (matched, copy, callbacks) {
+            for (_, callback) in callbacks.iter_mut() {
+                callback(&n);
+            }
+        }
         if let (true, Some(limit)) = (matched, credit) {
             self.send_credit(notification.subscription_id, limit)?;
         }
@@ -1907,6 +2069,61 @@ impl Client {
                 return Ok(n);
             }
         }
+    }
+
+    /// Calls `callback` with every notification routed to the data subscription
+    /// `subscription_id`, after it is queued, while the client waits for notifications
+    /// or replies. Returns the id that removes it; the callbacks go with the
+    /// subscription when it is deleted or the client reconnects.
+    pub fn add_subscription_callback(
+        &mut self,
+        subscription_id: u32,
+        callback: impl FnMut(&SubscriptionNotification) + Send + 'static,
+    ) -> Result<u64> {
+        if !self.subscriptions.contains(subscription_id) {
+            return Err(Error::Argument(format!(
+                "Unknown subscription: {subscription_id:#x}"
+            )));
+        }
+        self.next_callback_id += 1;
+        self.subscription_callbacks
+            .entry(subscription_id)
+            .or_default()
+            .push((self.next_callback_id, Box::new(callback)));
+        Ok(self.next_callback_id)
+    }
+
+    /// Removes a callback [`Client::add_subscription_callback`] added; returns whether
+    /// it was there.
+    pub fn remove_subscription_callback(&mut self, subscription_id: u32, callback_id: u64) -> bool {
+        let Some(callbacks) = self.subscription_callbacks.get_mut(&subscription_id) else {
+            return false;
+        };
+        let before = callbacks.len();
+        callbacks.retain(|(id, _)| *id != callback_id);
+        before != callbacks.len()
+    }
+
+    /// The notifications of `subscription_id`, each waited for up to `timeout`, at most
+    /// `limit` of them (without end when `None`). The first error ends the iteration
+    /// after it is yielded.
+    pub fn subscription_notifications(
+        &mut self,
+        subscription_id: u32,
+        timeout: Duration,
+        limit: Option<usize>,
+    ) -> impl Iterator<Item = Result<SubscriptionNotification>> + '_ {
+        let mut delivered = 0;
+        let mut failed = false;
+        std::iter::from_fn(move || {
+            if failed || limit.is_some_and(|limit| delivered >= limit) {
+                return None;
+            }
+            delivered += 1;
+            let next = self.receive_subscription_notification(Some(subscription_id), timeout);
+            failed = next.is_err();
+            Some(next)
+        })
     }
 
     /// Queue and sequence-gap counters of a data subscription.

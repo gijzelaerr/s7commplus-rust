@@ -17,11 +17,13 @@ usage: run.py
 import datetime
 import hashlib
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -423,6 +425,183 @@ def comment_checks(
         )
 
 
+def session_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """`session-info` reports what the Python client's session properties report."""
+    with emulator(tls) as server:
+        rust = cli(server.port, "--auto-reconnect", "session-info", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            info = client.device_info
+            oms = client.session_oms_version
+            roles = client.server_session_roles
+            expected = [
+                "device -"
+                if info is None
+                else f"device {info.order_number}|{info.firmware}|{info.name or '-'}|{info.family or '-'}",
+                "oms -"
+                if oms is None
+                else f"oms {oms[0]} {'-' if oms[1] is None else oms[1]}",
+                f"secured {str(client.secured_session).lower()}",
+                # The emulator sends ServerSession.Roles (305) = 1 without a Role (299);
+                # the Python client keeps the roles only alongside a role, so it says None.
+                f"roles {'1' if roles is None else roles}",
+                "auto-reconnect true",
+            ]
+        finally:
+            client.disconnect()
+        expect(
+            rust.returncode == 0 and rust.stdout.splitlines() == expected,
+            f"{label}: session-info matches Python: {rust.stdout!r} {expected} {rust.stderr!r}",
+        )
+
+
+@contextmanager
+def relay(port: int) -> Iterator[tuple[int, Callable[[], None]]]:
+    """A TCP relay to `port` on a free port, and a function that cuts its connections."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    sockets: list[socket.socket] = []
+    lock = threading.Lock()
+
+    def pump(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (source, sink):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def accept() -> None:
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(("127.0.0.1", port))
+            with lock:
+                sockets.extend((client, upstream))
+            threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+
+    def cut() -> None:
+        with lock:
+            for s in sockets:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                s.close()
+            sockets.clear()
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        yield listener.getsockname()[1], cut
+    finally:
+        listener.close()
+        cut()
+
+
+def auto_reconnect_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+) -> None:
+    """With --auto-reconnect a read that finds the connection cut reconnects and runs again;
+    without it, the read fails."""
+    for auto, expected_ok in ((True, True), (False, False)):
+        with emulator(tls) as server, relay(server.port) as (port, cut):
+            extra = ("--auto-reconnect",) if auto else ()
+            process = subprocess.Popen(
+                [
+                    str(CLI),
+                    *flags,
+                    *extra,
+                    "127.0.0.1",
+                    str(port),
+                    "read-after-reset",
+                    "1",
+                    "0",
+                    "4",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            assert process.stdin is not None and process.stdout is not None
+            first = process.stdout.readline().strip()
+            cut()
+            time.sleep(0.2)
+            process.stdin.write("go\n")
+            process.stdin.flush()
+            try:
+                stdout, stderr = process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+            if expected_ok:
+                ok = (
+                    process.returncode == 0
+                    and first == "00010203"
+                    and stdout.split() == ["00010203", "generation", "1"]
+                )
+            else:
+                ok = process.returncode != 0 and first == "00010203"
+            expect(
+                ok,
+                f"{label}: a read after a cut connection {'reconnects' if auto else 'fails'} "
+                f"(auto-reconnect {auto}): {first!r} {stdout!r} {stderr.strip()!r}",
+            )
+
+
+def callback_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+) -> None:
+    """A subscription callback sees every notification the iterator delivers."""
+    with emulator(tls) as server:
+        db = server.register_symbolic_db(
+            3, bytearray(16), 0x90000001, b"", {(2,): ("Int", 0, 0)}
+        )
+        db.write(0, b"\x00\x2a")
+        process = subprocess.Popen(
+            [
+                str(CLI),
+                *flags,
+                "127.0.0.1",
+                str(server.port),
+                "subscribe-callbacks",
+                "3",
+                "8A0E0003.2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert process.stdout is not None
+        lines = [process.stdout.readline().strip()]
+        for value in (b"\x04\xd2", b"\x00\x07"):
+            db.write(0, value)
+            lines.append(process.stdout.readline().strip())
+        # read the rest through the same buffered reader: communicate() would skip
+        # what readline() already buffered
+        rest = process.stdout.read()
+        assert process.stderr is not None
+        stderr = process.stderr.read()
+        process.wait(timeout=30)
+        expect(
+            process.returncode == 0
+            and lines == ["callback 1=002a", "callback 1=04d2", "callback 1=0007"]
+            and rest.strip() == "delivered 3 callbacks 3 removed true",
+            f"{label}: subscription callbacks: {lines} {rest!r} {stderr.strip()!r}",
+        )
+
+
 def browse_checks(
     label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
 ) -> None:
@@ -784,6 +963,9 @@ def main() -> None:
     device_checks("plain V1", None, (), None)
     browse_checks("plain V1", None, (), None)
     comment_checks("plain V1", None, (), None)
+    session_checks("plain V1", None, (), None)
+    auto_reconnect_checks("plain V1", None, ())
+    callback_checks("plain V1", None, ())
     tag_checks("plain V1", None, (), None)
     reconnect_checks("plain V1", None, ())
     with tempfile.TemporaryDirectory() as directory:
@@ -793,6 +975,9 @@ def main() -> None:
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         comment_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        session_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        auto_reconnect_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
+        callback_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
         tag_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
         reconnect_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
     if failures:

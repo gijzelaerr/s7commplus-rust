@@ -22,7 +22,11 @@ subscriptions lost with the old one. `program_objects` lists the program tree an
 what TIA Portal shows for a block (sizes, times, title, comment, IdentES header and
 data-block kind), and `get_comments` the comments typed in TIA Portal, resolved onto
 the names `browse` returns (with the UDT, FB and instance-DB inheritance s7commplus
-applies). The zlib preset dictionaries
+applies). `device_info` names the module and family from the order number the PLC
+reports, `session_oms_version`, `secured_session` and `server_session_roles` read the
+session, `set_auto_reconnect` (or `ConnectOptions::auto_reconnect`) lets reads that find
+the connection lost reconnect and run once more, and `add_subscription_callback` and
+`subscription_notifications` deliver data notifications. The zlib preset dictionaries
 most of it needs are LGPL-3.0 data from S7CommPlusDriver, embedded only with the
 `zlib-dicts` feature (see `zlib_dicts/NOTICE-S7CommPlusDriver`), so the default build
 is MIT only. Data subscriptions route notifications to
@@ -57,7 +61,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|program-change|objects|explore-xml|block-props|comments|types|subscribe|resubscribe|alarms|cpu-state|stop|run|time|set-time|identify`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|program-change|objects|explore-xml|block-props|comments|session-info|read-after-reset|subscribe-callbacks|types|subscribe|resubscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

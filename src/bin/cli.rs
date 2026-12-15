@@ -5,7 +5,8 @@
 //! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --password P, --username U,
 //! --max-items N, --max-request-bytes N, --timeout SECONDS,
 //! --session-key-fingerprint FF:HHHHHHHHHHHHHHHH (the public key of a V1 SessionKey PLC
-//! that names only its key family), --test-key2 HEX (emulator tests only).
+//! that names only its key family), --test-key2 HEX (emulator tests only),
+//! --auto-reconnect.
 //!
 //! Commands:
 //!   info                          session id, version, TLS, protection level, device
@@ -29,6 +30,9 @@
 //!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
 //!                                 dictionaries need the zlib-dicts feature)
 //!   block-props DB|FB|FC|OB NAME|NUMBER
+//!   session-info                device info, OMS versions, secured session, roles
+//!   read-after-reset DB START SIZE   read, wait for a stdin line, read again
+//!   subscribe-callbacks COUNT ACCESS...  notifications through a callback
 //!   comments [NAME...]          TIA comments; each NAME through Comments::find
 //!                                 one `field value` line per block property
 //!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
@@ -157,6 +161,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--password" => options.password = Some(value()?),
             "--username" => options.username = Some(value()?),
+            "--auto-reconnect" => options.auto_reconnect = true,
             "--session-key-fingerprint" => options.session_key_fingerprint = Some(value()?),
             "--test-key2" => {
                 let key2 = parse_hex(&value()?)?;
@@ -208,6 +213,86 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             if let Some(device) = client.device_string() {
                 println!("device {device}");
             }
+        }
+        ("session-info", []) => {
+            let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+            match client.device_info() {
+                Some(d) => println!(
+                    "device {}|{}|{}|{}",
+                    d.order_number,
+                    d.firmware,
+                    d.name.unwrap_or("-"),
+                    d.family.unwrap_or("-")
+                ),
+                None => println!("device -"),
+            }
+            println!(
+                "oms {}",
+                opt(client
+                    .session_oms_version()
+                    .map(|(system, project)| format!(
+                        "{system} {}",
+                        opt(project.map(|p| p.to_string()))
+                    )))
+            );
+            println!("secured {}", client.secured_session());
+            println!(
+                "roles {}",
+                opt(client.server_session_roles().map(|r| r.to_string()))
+            );
+            println!("auto-reconnect {}", client.auto_reconnect());
+        }
+        ("read-after-reset", [db, start, size]) => {
+            // reads, waits for a line on stdin (the harness cuts the connection
+            // meanwhile), and reads again
+            let (db, start, size) = (number(db)?, number(start)?, number(size)?);
+            println!("{}", hex(&client.db_read(db, start, size).map_err(e)?));
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            println!("{}", hex(&client.db_read(db, start, size).map_err(e)?));
+            println!("generation {}", client.connection_generation());
+        }
+        ("subscribe-callbacks", [count, sequences @ ..]) if !sequences.is_empty() => {
+            let count: usize = number(count)?;
+            let items = sequences
+                .iter()
+                .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let settings = SubscriptionSettings {
+                cycle_ms: 50,
+                ..SubscriptionSettings::default()
+            };
+            let id = client.create_subscription(&items, settings).map_err(e)?;
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = seen.clone();
+            let callback = client
+                .add_subscription_callback(id, move |n| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let values: Vec<String> = n
+                        .values
+                        .iter()
+                        .map(|(r, v)| format!("{r}={}", hex(v)))
+                        .collect();
+                    println!("callback {}", values.join(" "));
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                })
+                .map_err(e)?;
+            let mut delivered = 0;
+            for n in client.subscription_notifications(id, Duration::from_secs(10), Some(count)) {
+                n.map_err(e)?;
+                delivered += 1;
+            }
+            let removed = client.remove_subscription_callback(id, callback);
+            println!(
+                "delivered {delivered} callbacks {} removed {removed}",
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            client.delete_subscription(id).map_err(e)?;
         }
         ("read", [db, start, size]) => {
             println!(

@@ -60,6 +60,10 @@ pub mod ids {
     pub const SERVER_SESSION_REQUEST: u32 = 303;
     pub const SERVER_SESSION_RESPONSE: u32 = 304;
     pub const SERVER_SESSION_VERSION: u32 = 306;
+    /// ServerSession.Role.
+    pub const SERVER_SESSION_ROLE: u32 = 299;
+    /// ServerSession.Roles.
+    pub const SERVER_SESSION_ROLES: u32 = 305;
     pub const THE_PLC_PROGRAM: u32 = 3;
     pub const BLOCK_NUMBER: u32 = 2521;
     pub const DB_CLASS: u32 = 2574;
@@ -546,6 +550,10 @@ pub struct CreateObjectReply {
     pub fingerprint: Option<String>,
     /// A SessionKey controller's session challenge (attribute 303).
     pub challenge: Option<Vec<u8>>,
+    /// ServerSession.Role (attribute 299).
+    pub role: Option<u32>,
+    /// ServerSession.Roles, the mask of every role the session may take (attribute 305).
+    pub roles: Option<u32>,
 }
 
 /// Decodes a CreateObject reply payload: return value, object ids, then the tree.
@@ -567,6 +575,8 @@ pub fn decode_create_object_reply(payload: &[u8]) -> Result<CreateObjectReply, D
         server_session_version: None,
         fingerprint: None,
         challenge: None,
+        role: None,
+        roles: None,
     };
     // Walk the tree item by item, keeping the bytes of attribute 306 (the last one).
     let data = cursor.data();
@@ -619,6 +629,12 @@ pub fn decode_create_object_reply(payload: &[u8]) -> Result<CreateObjectReply, D
                 },
             ) if reply.challenge.is_none() => {
                 reply.challenge = Some(elements.clone());
+            }
+            Item::Attribute(ids::SERVER_SESSION_ROLE, Value::Scalar(PValue::UDInt(role))) => {
+                reply.role = Some(*role);
+            }
+            Item::Attribute(ids::SERVER_SESSION_ROLES, Value::Scalar(PValue::UDInt(roles))) => {
+                reply.roles = Some(*roles);
             }
             _ => {}
         }
@@ -748,14 +764,20 @@ mod tests {
                 319,
                 Value::Scalar(PValue::WString(b"1;6ES7 512-1CK01-0AB0;V2.9".to_vec()))
             ),
+            Item::Member(315, Value::Scalar(PValue::UDInt(320))),
+            Item::Member(316, Value::Scalar(PValue::UDInt(0))),
             Item::StructEnd,
+            Item::Attribute(299, Value::Scalar(PValue::UDInt(0x2000_0001))),
+            Item::Attribute(305, Value::Scalar(PValue::UDInt(3))),
             Item::ObjectEnd,
         ];
         crate::tree::encode_items(&items, &mut payload);
         let reply = decode_create_object_reply(&payload).unwrap();
         assert_eq!(reply.session_id, 128);
         assert_eq!(reply.subscription_container_id, 5);
+        assert_eq!((reply.role, reply.roles), (Some(0x2000_0001), Some(3)));
         let version = reply.server_session_version.unwrap();
+        assert_eq!(crate::session::oms_version(&version), Some((320, Some(0))));
         assert_eq!(&version[..2], &[0x00, 0x17]);
         assert_eq!(*version.last().unwrap(), 0x00);
         let stripped = strip_paom_string(&version);

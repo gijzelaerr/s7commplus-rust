@@ -240,8 +240,10 @@ fn latin1(raw: &[u8]) -> String {
 
 fn utf16(raw: &[u8]) -> Option<String> {
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
         .collect();
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
@@ -575,7 +577,7 @@ pub fn encode(
                 TagValue::DateTime(dt) => {
                     return Err(ValueError::Range(format!(
                         "{dt:?} is not a valid date and time"
-                    )))
+                    )));
                 }
                 TagValue::Int(v) => *v,
                 other => return Err(type_error(name, "a date and time or an integer", other)),
@@ -744,10 +746,9 @@ fn finish(node: Node) -> TagValue {
         && DTL_MEMBERS
             .iter()
             .all(|m| members.iter().any(|(k, _)| k == m))
+        && let Some(dt) = dtl(&members)
     {
-        if let Some(dt) = dtl(&members) {
-            return TagValue::DateTime(dt);
-        }
+        return TagValue::DateTime(dt);
     }
     TagValue::Struct(members)
 }
@@ -811,7 +812,7 @@ pub fn assemble(prefix: &str, leaves: Vec<(String, TagValue)>) -> Result<TagValu
                 Node::Leaf(_) => {
                     return Err(ValueError::Range(format!(
                         "{name:?} nests below the leaf {step:?}"
-                    )))
+                    )));
                 }
             };
         }
@@ -916,13 +917,13 @@ pub fn split(
                     return Err(ValueError::Type(format!(
                         "{} is an array; give an Array, got {other:?}",
                         where_()
-                    )))
+                    )));
                 }
                 (other, Step::Member(_)) => {
                     return Err(ValueError::Type(format!(
                         "{} is a struct; give a Struct, got {other:?}",
                         where_()
-                    )))
+                    )));
                 }
             };
         }
@@ -977,7 +978,7 @@ fn element(
                 return Err(ValueError::Type(format!(
                     "{where_} dimension {} must be an Array, got {other:?}",
                     dimension + 2
-                )))
+                )));
             }
         };
     }

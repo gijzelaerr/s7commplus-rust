@@ -107,7 +107,7 @@ pub fn put_u64(out: &mut Vec<u8>, value: u64) {
     } else {
         let high = value >> 8;
         let count = group_count(high);
-        out.extend(core::iter::repeat(0x80).take(8 - count));
+        out.extend(core::iter::repeat_n(0x80, 8 - count));
         for index in (0..count).rev() {
             out.push((((high >> (7 * index)) & 0x7f) as u8) | 0x80);
         }

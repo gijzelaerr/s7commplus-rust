@@ -2,7 +2,7 @@
 //! (`DB_AllTypes_Std`, s7commplus tests/fixtures/s7_1500_db_alltypes_std.py) and the
 //! tags s7commplus `typeinfo.build_tree`/`build_flat_list` make of it.
 
-use s7commplus::browse::{build, type_objects_from_explore, Root, PROCESS_AREAS};
+use s7commplus::browse::{PROCESS_AREAS, Root, build, type_objects_from_explore};
 
 fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())

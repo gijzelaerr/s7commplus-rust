@@ -1,9 +1,9 @@
 //! Subscription notifications (opcode `0x33`), following lean-s7commplus
 //! `Notification.lean` (s7commplus `subscription.parse_subscription_notification`).
 
-use crate::cursor::Cursor;
-use crate::tree::{decode_value, Value};
 use crate::DecodeError;
+use crate::cursor::Cursor;
+use crate::tree::{Value, decode_value};
 use alloc::vec::Vec;
 
 /// The opcode of a notification.
@@ -60,7 +60,7 @@ fn decode_item(cursor: &mut Cursor) -> Result<Option<NotificationItem>, DecodeEr
             return Err(DecodeError::Invalid {
                 offset: cursor.offset() - 1,
                 what: "unsupported notification item status",
-            })
+            });
         }
     }))
 }

@@ -2,8 +2,8 @@
 //! s7commplus `compress_blob` makes of the text (s7commplus 417562b).
 
 use s7commplus::blob::{
-    decompress_blob, dictionary, find_and_decompress, find_preset_stream, preset_headers,
-    preset_streams, BlobError, PRESETS,
+    BlobError, PRESETS, decompress_blob, dictionary, find_and_decompress, find_preset_stream,
+    preset_headers, preset_streams,
 };
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -15,8 +15,7 @@ fn unhex(text: &str) -> Vec<u8> {
 
 const LINE_COMM: &str = "787d3c55436ac3e634a810d43c43a0226ce6804d50b2f3cd2fc92f52282e484d4db1d187abb3b3d1879a826021590100ba622a1c";
 #[cfg_attr(not(feature = "zlib-dicts"), allow(dead_code))]
-const TEXT: &str =
-    "<CommentDictionary><Comment Path=\"1\"><DictEntry Language=\"en-US\">Motor speed</DictEntry></Comment></CommentDictionary>";
+const TEXT: &str = "<CommentDictionary><Comment Path=\"1\"><DictEntry Language=\"en-US\">Motor speed</DictEntry></Comment></CommentDictionary>";
 
 #[test]
 fn standard_stream() {

@@ -1,7 +1,7 @@
 //! The device table against s7commplus `devices.py` (tests/fixtures/devices.json,
 //! written from it): every order number's family, and PAOM strings parsed.
 
-use s7commplus::devices::{device_family, device_name, parse_device_string, DEVICE_NAMES};
+use s7commplus::devices::{DEVICE_NAMES, device_family, device_name, parse_device_string};
 
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/devices.json")).unwrap()

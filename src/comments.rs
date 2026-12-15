@@ -369,7 +369,7 @@ fn build_member(
         id: int(m, "ID", 0)?,
         // a referenced, not embedded, type is a part with a Block but no Kind
         referenced_type: target
-            .filter(|t| t.attribute("Kind").map_or(true, str::is_empty))
+            .filter(|t| t.attribute("Kind").is_none_or(str::is_empty))
             .and_then(|t| t.attribute("Block"))
             .filter(|b| !b.is_empty())
             .map(String::from),
@@ -426,33 +426,33 @@ fn parse_source_part(
             members.extend(build_members(&[header], name, &subparts, seen, limits)?);
             if let Some(target) = subpart(header, &subparts, seen)? {
                 let kind = target.attribute("Kind").unwrap_or("");
-                if let Some(section) = kind.strip_suffix("Section") {
-                    if !read.contains(&target.id()) {
-                        read.push(target.id());
-                        members.extend(build_members(
-                            &payload_members(target),
-                            section,
-                            &subparts,
-                            seen,
-                            limits,
-                        )?);
-                    }
+                if let Some(section) = kind.strip_suffix("Section")
+                    && !read.contains(&target.id())
+                {
+                    read.push(target.id());
+                    members.extend(build_members(
+                        &payload_members(target),
+                        section,
+                        &subparts,
+                        seen,
+                        limits,
+                    )?);
                 }
             }
         }
     }
     // a section part no header selects (corrupt SubPartIndex) is still read
     for sp in &subparts {
-        if let Some(section) = sp.attribute("Kind").unwrap_or("").strip_suffix("Section") {
-            if !read.contains(&sp.id()) {
-                members.extend(build_members(
-                    &payload_members(*sp),
-                    section,
-                    &subparts,
-                    seen,
-                    limits,
-                )?);
-            }
+        if let Some(section) = sp.attribute("Kind").unwrap_or("").strip_suffix("Section")
+            && !read.contains(&sp.id())
+        {
+            members.extend(build_members(
+                &payload_members(*sp),
+                section,
+                &subparts,
+                seen,
+                limits,
+            )?);
         }
     }
     Ok(members)
@@ -475,10 +475,10 @@ impl BlockInterface {
                 references.insert(node.attribute("Block").unwrap_or("").to_string());
             } else if node.has_tag_name("ExternalType") {
                 references.insert(node.attribute("Name").unwrap_or("").to_string());
-            } else if node.has_tag_name("Member") {
-                if let Some(block) = quoted_block(node.attribute("Type").unwrap_or("")) {
-                    references.insert(block.to_string());
-                }
+            } else if node.has_tag_name("Member")
+                && let Some(block) = quoted_block(node.attribute("Type").unwrap_or(""))
+            {
+                references.insert(block.to_string());
             }
         }
         let mut primary = child(root, "Part");
@@ -490,14 +490,14 @@ impl BlockInterface {
         let mut kind = None;
         if let Some(p) = primary.filter(|p| p.attribute("Kind") == Some("Values")) {
             primary = children(p, "SubParts").find_map(|s| child(s, "Part"));
-            if let Some(p) = primary {
-                if let Some(block) = p.attribute("Block").filter(|b| !b.is_empty()) {
-                    let part_kind = p.attribute("Kind").unwrap_or("");
-                    if SOURCE_KINDS.contains(&part_kind) {
-                        kind = Some(part_kind.to_string());
-                        references.remove(block);
-                        source = Some(block.to_string());
-                    }
+            if let Some(p) = primary
+                && let Some(block) = p.attribute("Block").filter(|b| !b.is_empty())
+            {
+                let part_kind = p.attribute("Kind").unwrap_or("");
+                if SOURCE_KINDS.contains(&part_kind) {
+                    kind = Some(part_kind.to_string());
+                    references.remove(block);
+                    source = Some(block.to_string());
                 }
             }
         }

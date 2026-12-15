@@ -444,10 +444,10 @@ impl Builder<'_> {
                 }
             } else if oi.is_mdim {
                 self.add_mdim(&mut sub, vte, &oi, depth);
-            } else if oi.has_relation {
-                if let Some(t) = find(self.objects, oi.relation_id) {
-                    self.add_subnodes(&mut sub, t, depth + 1);
-                }
+            } else if oi.has_relation
+                && let Some(t) = find(self.objects, oi.relation_id)
+            {
+                self.add_subnodes(&mut sub, t, depth + 1);
             }
             node.children.push(sub);
         }
@@ -501,7 +501,7 @@ impl Builder<'_> {
             xx[0] += 1;
             if matches!(vte.softdatatype(), sdt::BOOL | sdt::BBOOL)
                 && xx[0] >= counts[0]
-                && counts[0] % 8 != 0
+                && !counts[0].is_multiple_of(8)
             {
                 arr_id = arr_id.wrapping_add(8 - (xx[0] % 8));
             }
@@ -686,10 +686,10 @@ pub fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
                 }
             }
             Item::ObjectEnd => {
-                if let Some(top) = stack.pop() {
-                    if !top.vartypes.is_empty() || top.tcom_size != 0 {
-                        out.push(top);
-                    }
+                if let Some(top) = stack.pop()
+                    && (!top.vartypes.is_empty() || top.tcom_size != 0)
+                {
+                    out.push(top);
                 }
             }
             _ => {}

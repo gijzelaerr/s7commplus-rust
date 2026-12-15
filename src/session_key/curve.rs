@@ -18,11 +18,7 @@ fn p() -> BigInt {
 
 fn reduce(value: &BigInt, p: &BigInt) -> BigInt {
     let r = value % p;
-    if r.sign() == Sign::Minus {
-        r + p
-    } else {
-        r
-    }
+    if r.sign() == Sign::Minus { r + p } else { r }
 }
 
 fn double(x: &BigInt, z: &BigInt, b: &BigInt, p: &BigInt) -> (BigInt, BigInt) {

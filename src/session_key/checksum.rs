@@ -1,4 +1,4 @@
-//! Multiplication in GF(2)[x] modulo x^128 + x^32 + x^15 + x^2 + 1, the blob's checksum
+//! Multiplication in GF(2)\[x\] modulo x^128 + x^32 + x^15 + x^2 + 1, the blob's checksum
 //! field (s7commplus `real_plc/checksum.py`).
 
 const REDUCTION: u128 = (1 << 32) | (1 << 15) | (1 << 2) | 1;

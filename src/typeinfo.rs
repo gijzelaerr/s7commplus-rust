@@ -5,8 +5,8 @@
 //! by a block of length 0. The first block of a vartype list starts with a 4-byte FirstId.
 //! An element must end exactly at its block's end, and a name must be followed by a zero.
 
-use crate::cursor::Cursor;
 use crate::DecodeError;
+use crate::cursor::Cursor;
 use alloc::vec::Vec;
 
 /// The size of each POffsetInfoType, by the selector in bits 12-15 of the attribute flags.

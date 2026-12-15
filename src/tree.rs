@@ -7,9 +7,9 @@
 //! The tree is read as a flat sequence of items with a stack of open objects and structs.
 
 use crate::cursor::Cursor;
-use crate::pvalue::{self, datatype, PValue};
+use crate::pvalue::{self, PValue, datatype};
 use crate::typeinfo::{self, VarnameList, VartypeList};
-use crate::{vlq, DecodeError};
+use crate::{DecodeError, vlq};
 use alloc::vec::Vec;
 
 /// The element size of an array datatype, or 0 when arrays of it are not accepted.

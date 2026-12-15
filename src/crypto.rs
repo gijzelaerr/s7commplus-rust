@@ -3,7 +3,7 @@
 
 use crate::pvalue::datatype;
 use crate::vlq;
-use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
@@ -71,7 +71,7 @@ pub fn new_response(
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&challenge[..16]);
     cbc::Encryptor::<aes::Aes256>::new(&key.into(), &iv.into())
-        .encrypt_padded_vec_mut::<Pkcs7>(&legitimation_payload(password, username))
+        .encrypt_padded_vec::<Pkcs7>(&legitimation_payload(password, username))
 }
 
 /// Whether a legitimation return value says the credentials were refused: the code

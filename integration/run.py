@@ -595,23 +595,34 @@ def plcsim_checks() -> None:
 
 
 def acceptance_checks() -> None:
-    """The real-PLC acceptance report runs end to end. The emulator refuses alarm
-    subscriptions, so that scenario fails here and the exit status is not checked."""
+    """The real-PLC acceptance report runs end to end. By default it creates nothing on
+    the PLC; --subscriptions adds the subscription scenarios, and the emulator refuses
+    alarm subscriptions, so that row fails here."""
     with emulator() as server:
         report = cli(server.port, "acceptance", "7:2")
         rows = [line for line in report.stdout.splitlines() if line.startswith("| ")]
         expect(
-            "| session | pass |" in report.stdout
+            report.returncode == 0
+            and "| session | pass |" in report.stdout
+            and "| subscription | skip | creates a subscription; pass --subscriptions |"
+            in report.stdout
+            and "| alarm subscription | skip |" in report.stdout
             and "| scratch write | pass | DB7.DBB2 written, read back and restored |"
             in report.stdout
             and len(rows) == 14
             and "127.0.0.1" not in report.stdout,
-            f"acceptance: the Markdown report: {report.stdout!r} {report.stderr!r}",
+            f"acceptance: the read-only Markdown report: {report.stdout!r} {report.stderr!r}",
         )
         db = server.get_db(7)
         expect(
             db is not None and db.read(2, 1) == bytes(1),
             "acceptance: the scratch byte is restored",
+        )
+        opted_in = cli(server.port, "acceptance", "--subscriptions")
+        expect(
+            "| alarm subscription | FAIL |" in opted_in.stdout
+            and "| scratch write | skip |" in opted_in.stdout,
+            f"acceptance --subscriptions: runs the subscription scenarios: {opted_in.stdout!r}",
         )
 
 

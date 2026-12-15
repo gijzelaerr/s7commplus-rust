@@ -10,9 +10,10 @@
 //! --auto-reconnect.
 //!
 //! Commands:
-//!   acceptance \[DB:OFFSET\]      the safe real-PLC checks, as a Markdown report; with
-//!                                 DB:OFFSET also inverts, reads back and restores
-//!                                 that scratch byte
+//!   acceptance \[--subscriptions\] \[DB:OFFSET\]   the read-only real-PLC checks, as a
+//!                                 Markdown report; --subscriptions also creates and
+//!                                 deletes a data and an alarm subscription, DB:OFFSET
+//!                                 also inverts, reads back and restores that scratch byte
 //!   info                          session id, version, TLS, protection level, device
 //!   read DB START SIZE            bytes as hex
 //!   write DB START HEX
@@ -381,12 +382,20 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             client.renew_session_key().map_err(e)?;
             println!("renewed");
         }
-        ("acceptance", []) => acceptance(client, None)?,
-        ("acceptance", [target]) => {
-            let (db, offset) = target
-                .split_once(':')
-                .ok_or("usage: acceptance [DB:OFFSET]")?;
-            acceptance(client, Some((number(db)?, number(offset)?)))?
+        ("acceptance", rest) => {
+            let mut write = None;
+            let mut subscriptions = false;
+            for operand in rest {
+                if operand == "--subscriptions" {
+                    subscriptions = true;
+                    continue;
+                }
+                let (db, offset) = operand
+                    .split_once(':')
+                    .ok_or("usage: acceptance [--subscriptions] [DB:OFFSET]")?;
+                write = Some((number(db)?, number(offset)?));
+            }
+            acceptance(client, write, subscriptions)?
         }
         ("browse", []) => {
             for block in client.list_datablocks().map_err(e)? {
@@ -716,10 +725,16 @@ struct Outcome {
 }
 
 /// Runs the safe real-PLC acceptance scenarios and prints a Markdown report that a
-/// tester can paste into an issue. Read-only unless `write` names a scratch byte, which
-/// is inverted, read back and restored. The report leaves out the PLC's address, serial
+/// tester can paste into an issue. Strictly read-only by default: it creates no objects
+/// on the PLC. `subscriptions` adds a data and an alarm subscription, created and
+/// deleted again; `write` names a scratch byte, which is inverted, read back and
+/// restored. The report leaves out the PLC's address, serial
 /// number, plant designation and location.
-fn acceptance(client: &mut Client, write: Option<(u16, u32)>) -> Result<(), String> {
+fn acceptance(
+    client: &mut Client,
+    write: Option<(u16, u32)>,
+    subscriptions: bool,
+) -> Result<(), String> {
     let mut outcomes: Vec<Outcome> = Vec::new();
     let mut tags: Vec<s7commplus::browse::VarInfo> = Vec::new();
     let mut run =
@@ -821,6 +836,9 @@ fn acceptance(client: &mut Client, write: Option<(u16, u32)>) -> Result<(), Stri
         .map(|t| t.access_sequence.clone())
         .collect();
     run(client, "subscription", &mut |c| {
+        if !subscriptions {
+            return Err("skip: creates a subscription; pass --subscriptions".into());
+        }
         if sequences.is_empty() {
             return Err("skip: no scalar tags browsed".into());
         }
@@ -844,6 +862,9 @@ fn acceptance(client: &mut Client, write: Option<(u16, u32)>) -> Result<(), Stri
         ))
     });
     run(client, "alarm subscription", &mut |c| {
+        if !subscriptions {
+            return Err("skip: creates a subscription; pass --subscriptions".into());
+        }
         let id = c.create_alarm_subscription(None, None, 10).map_err(e)?;
         c.delete_alarm_subscription(id).map_err(e)?;
         Ok("created and deleted".into())

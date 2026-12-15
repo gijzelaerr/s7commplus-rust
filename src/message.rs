@@ -149,6 +149,8 @@ pub enum Assembled {
     Complete {
         version: u8,
         data: Vec<u8>,
+        /// The length of each fragment's data in `data`, in order.
+        fragments: Vec<usize>,
         consumed: usize,
     },
 }
@@ -162,6 +164,7 @@ pub const MAX_FRAGMENTS: usize = 4096;
 pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
     let mut offset = 0;
     let mut data = Vec::new();
+    let mut fragments = Vec::new();
     let mut version = None;
     for _ in 0..MAX_FRAGMENTS {
         if stream.len() < offset + 4 {
@@ -201,10 +204,12 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
             return Ok(Assembled::Incomplete);
         }
         data.extend_from_slice(&stream[offset + 4..end]);
+        fragments.push(length);
         if stream[end..end + 4] == [PROTOCOL_ID, v, 0, 0] {
             return Ok(Assembled::Complete {
                 version: v,
                 data,
+                fragments,
                 consumed: end + 4,
             });
         }
@@ -596,10 +601,12 @@ pub fn decode_create_object_reply(payload: &[u8]) -> Result<CreateObjectReply, D
                 Value::Scalar(PValue::WString(text)),
             ) => {
                 if let Ok(text) = core::str::from_utf8(text) {
-                    if reply.fingerprint.is_none()
-                        && text.chars().count() == 19
-                        && text.chars().nth(2) == Some(':')
-                    {
+                    // A full key id `FF:HHHHHHHHHHHHHHHH`, or only the key family `FF`, as
+                    // older PLCs advertise it (s7commplus `parse_family_identifier`).
+                    let full = text.chars().count() == 19 && text.chars().nth(2) == Some(':');
+                    let family_only =
+                        text.len() == 2 && text.bytes().all(|b| b.is_ascii_hexdigit());
+                    if reply.fingerprint.is_none() && (full || family_only) {
                         reply.fingerprint = Some(String::from(text));
                     }
                 }
@@ -716,6 +723,7 @@ mod tests {
             Ok(Assembled::Complete {
                 version: 1,
                 data: alloc::vec![0xaa, 0xbb, 0xcc],
+                fragments: alloc::vec![2, 1],
                 consumed: 15
             })
         );

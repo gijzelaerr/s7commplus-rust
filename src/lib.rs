@@ -21,11 +21,15 @@ pub mod cursor;
 pub mod device;
 #[cfg(feature = "std")]
 pub mod error;
+#[cfg(feature = "std")]
+pub mod keyed;
 pub mod legitimation;
 pub mod message;
 pub mod notification;
 pub mod program;
 pub mod pvalue;
+#[cfg(feature = "std")]
+pub mod session_key;
 pub mod subscription;
 #[cfg(feature = "tls")]
 pub mod tls;

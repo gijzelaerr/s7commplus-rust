@@ -223,8 +223,10 @@ fn name(raw: &[u8]) -> String {
     // A NUL means UTF-16, else one byte per character, read as UTF-8 (s7commplus).
     let text = if raw.contains(&0) {
         let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {

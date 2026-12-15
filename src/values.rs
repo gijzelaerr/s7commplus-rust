@@ -240,8 +240,10 @@ fn latin1(raw: &[u8]) -> String {
 
 fn utf16(raw: &[u8]) -> Option<String> {
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
         .collect();
     char::decode_utf16(units)
         .collect::<Result<String, _>>()

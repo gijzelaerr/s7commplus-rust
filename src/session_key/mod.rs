@@ -256,7 +256,7 @@ fn encrypt_challenge_and_key2(
     full.extend_from_slice(&challenge_block);
     counter = advance_counter(counter);
     checksum = fold(checksum, &challenge_block);
-    for chunk in key2.chunks_exact(16) {
+    for chunk in key2.as_chunks::<16>().0 {
         let block = xor(&aes(counter), chunk);
         full.extend_from_slice(&block);
         counter = advance_counter(counter);

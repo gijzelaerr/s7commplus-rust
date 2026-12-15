@@ -81,11 +81,8 @@ fn continue_sha256(digest: &[u8; 32], data: &[u8], total: u64) -> [u8; 32] {
         0,
     );
     raw.extend_from_slice(&(total * 8).to_be_bytes());
-    let blocks: Vec<[u8; 64]> = raw
-        .chunks_exact(64)
-        .map(|chunk| chunk.try_into().expect("64-byte chunk"))
-        .collect();
-    sha2::block_api::compress256(&mut state, &blocks);
+    let (blocks, _) = raw.as_chunks::<64>();
+    sha2::block_api::compress256(&mut state, blocks);
     let mut out = [0u8; 32];
     for (i, word) in state.iter().enumerate() {
         out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());

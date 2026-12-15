@@ -36,6 +36,20 @@ See the [documentation](https://docs.rs/s7commplus-rust) and the [examples](exam
 > This is not a Siemens product, and so far it has been tested against an emulator only.
 > Use it only with an isolated PLC that is not safety-critical.
 
+## Testing on a real PLC
+
+Reports from real controllers are very welcome. On an isolated test PLC, run:
+
+```sh
+cargo install s7commplus-rust
+s7commplus-cli 192.168.0.10 102 acceptance            # read-only
+s7commplus-cli --tls 192.168.0.10 102 acceptance      # PLCs with secure communication
+s7commplus-cli --password '…' 192.168.0.10 102 acceptance 2:0   # also invert, check and restore DB2.DBB0
+```
+
+It prints a Markdown table to paste into an issue: the PLC's model and firmware, without its address or
+serial number. Give `DB:OFFSET` only for a byte that is safe to change.
+
 ## Related projects
 
 - [s7commplus](https://github.com/gijzelaerr/s7commplus-python), the Python reference

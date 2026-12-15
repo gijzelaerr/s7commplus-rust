@@ -357,6 +357,28 @@ def tls_checks(directory: str) -> None:
             wrong.returncode != 0 and "pinned" in wrong.stderr,
             f"TLS: a wrong pin is refused: {wrong.stderr.strip()!r}",
         )
+        key_log = os.path.join(directory, "keys.log")
+        logged = subprocess.run(
+            [
+                str(CLI),
+                "--tls-pin",
+                pin,
+                "--tls-key-log",
+                "127.0.0.1",
+                str(server.port),
+                "info",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "SSLKEYLOGFILE": key_log},
+        )
+        lines = Path(key_log).read_text().split() if os.path.exists(key_log) else []
+        expect(
+            logged.returncode == 0 and "CLIENT_TRAFFIC_SECRET_0" in lines,
+            f"TLS: --tls-key-log writes the session's secrets to SSLKEYLOGFILE: {lines[:1]!r} {logged.stderr!r}",
+        )
     with emulator((cert_path, key_path), max_response_pdu=8) as server:
         data_checks(
             server.port,
@@ -570,6 +592,27 @@ def plcsim_checks() -> None:
                 wrong_key.returncode != 0,
                 f"{label}: another session key fails: {wrong_key.stderr.strip()!r}",
             )
+
+
+def acceptance_checks() -> None:
+    """The real-PLC acceptance report runs end to end. The emulator refuses alarm
+    subscriptions, so that scenario fails here and the exit status is not checked."""
+    with emulator() as server:
+        report = cli(server.port, "acceptance", "7:2")
+        rows = [line for line in report.stdout.splitlines() if line.startswith("| ")]
+        expect(
+            "| session | pass |" in report.stdout
+            and "| scratch write | pass | DB7.DBB2 written, read back and restored |"
+            in report.stdout
+            and len(rows) == 14
+            and "127.0.0.1" not in report.stdout,
+            f"acceptance: the Markdown report: {report.stdout!r} {report.stderr!r}",
+        )
+        db = server.get_db(7)
+        expect(
+            db is not None and db.read(2, 1) == bytes(1),
+            "acceptance: the scratch byte is restored",
+        )
 
 
 def family_only_checks() -> None:
@@ -1199,6 +1242,7 @@ def main() -> None:
 
     sessionkey_checks()
     plcsim_checks()
+    acceptance_checks()
     family_only_checks()
     for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
         subscription_checks(

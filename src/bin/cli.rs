@@ -2,13 +2,17 @@
 //!
 //! usage: `s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]`
 //!
-//! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --password P, --username U,
+//! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --tls-key-log (TLS secrets to the
+//! file SSLKEYLOGFILE names, for Wireshark), --password P, --username U,
 //! --max-items N, --max-request-bytes N, --timeout SECONDS,
 //! --session-key-fingerprint FF:HHHHHHHHHHHHHHHH (the public key of a V1 SessionKey PLC
 //! that names only its key family), --test-key2 HEX (emulator tests only),
 //! --auto-reconnect.
 //!
 //! Commands:
+//!   acceptance \[DB:OFFSET\]      the safe real-PLC checks, as a Markdown report; with
+//!                                 DB:OFFSET also inverts, reads back and restores
+//!                                 that scratch byte
 //!   info                          session id, version, TLS, protection level, device
 //!   read DB START SIZE            bytes as hex
 //!   write DB START HEX
@@ -158,6 +162,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 let pin = parse_hex(&value()?)?;
                 tls_options.certificate_sha256 =
                     Some(pin.try_into().map_err(|_| "a pin is 32 bytes")?);
+            }
+            #[cfg(feature = "tls")]
+            "--tls-key-log" => {
+                tls = true;
+                tls_options.key_log = true;
             }
             "--password" => options.password = Some(value()?),
             "--username" => options.username = Some(value()?),
@@ -371,6 +380,13 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
         ("renew", []) => {
             client.renew_session_key().map_err(e)?;
             println!("renewed");
+        }
+        ("acceptance", []) => acceptance(client, None)?,
+        ("acceptance", [target]) => {
+            let (db, offset) = target
+                .split_once(':')
+                .ok_or("usage: acceptance [DB:OFFSET]")?;
+            acceptance(client, Some((number(db)?, number(offset)?)))?
         }
         ("browse", []) => {
             for block in client.list_datablocks().map_err(e)? {
@@ -690,4 +706,185 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// One scenario of the acceptance run: its outcome and a one-line detail.
+struct Outcome {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+/// Runs the safe real-PLC acceptance scenarios and prints a Markdown report that a
+/// tester can paste into an issue. Read-only unless `write` names a scratch byte, which
+/// is inverted, read back and restored. The report leaves out the PLC's address, serial
+/// number, plant designation and location.
+fn acceptance(client: &mut Client, write: Option<(u16, u32)>) -> Result<(), String> {
+    let mut outcomes: Vec<Outcome> = Vec::new();
+    let mut tags: Vec<s7commplus::browse::VarInfo> = Vec::new();
+    let mut run =
+        |client: &mut Client,
+         name: &'static str,
+         scenario: &mut dyn FnMut(&mut Client) -> Result<String, String>| {
+            let (status, detail) = match scenario(client) {
+                Ok(detail) => ("pass", detail),
+                Err(error) if error.starts_with("skip: ") => ("skip", error[6..].to_string()),
+                Err(error) => ("FAIL", error),
+            };
+            outcomes.push(Outcome {
+                name,
+                status,
+                detail: detail.replace('|', "/").replace('\n', " "),
+            });
+            if !client.is_connected() {
+                let _ = client.reconnect();
+            }
+        };
+    let e = |e: s7commplus::Error| e.to_string();
+
+    run(client, "session", &mut |c| {
+        Ok(format!(
+            "V{} tls={} session-key={} protection-level={} oms={:?}",
+            c.protocol_version(),
+            c.tls_active(),
+            c.session_key_fingerprint().unwrap_or("-"),
+            c.protection_level().map_or("-".into(), |l| l.to_string()),
+            c.session_oms_version(),
+        ))
+    });
+    run(client, "identification", &mut |c| {
+        let id = c.read_identification().map_err(e)?;
+        Ok(format!(
+            "{} FW {} hw {} module {}",
+            id.order_number.unwrap_or_default(),
+            id.firmware.unwrap_or_default(),
+            id.hardware_revision.map_or("-".into(), |h| h.to_string()),
+            id.module_name.unwrap_or_default(),
+        ))
+    });
+    run(client, "cpu state", &mut |c| {
+        Ok(format!("{:?}", c.get_cpu_state().map_err(e)?))
+    });
+    run(client, "clock", &mut |c| {
+        let plc = c.get_plc_time().map_err(e)?;
+        let now = std::time::SystemTime::now();
+        let skew = match plc.duration_since(now) {
+            Ok(ahead) => ahead.as_secs_f64(),
+            Err(behind) => -behind.duration().as_secs_f64(),
+        };
+        Ok(format!("PLC clock {skew:+.1} s from this computer"))
+    });
+    let mut first_db: Option<u16> = None;
+    run(client, "data blocks", &mut |c| {
+        let blocks = c.list_datablocks().map_err(e)?;
+        first_db = blocks
+            .iter()
+            .map(|b| b.number)
+            .min()
+            .and_then(|n| u16::try_from(n).ok());
+        Ok(format!("{} data blocks", blocks.len()))
+    });
+    run(client, "program objects", &mut |c| {
+        Ok(format!("{} objects", c.program_objects().map_err(e)?.len()))
+    });
+    run(client, "browse", &mut |c| {
+        tags = c.browse().map_err(e)?;
+        Ok(format!("{} tags", tags.len()))
+    });
+    let names: Vec<String> = tags
+        .iter()
+        .filter(|t| t.array_dimensions.is_empty())
+        .take(20)
+        .map(|t| t.name.clone())
+        .collect();
+    run(client, "typed reads", &mut |c| {
+        if names.is_empty() {
+            return Err("skip: no scalar tags browsed".into());
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let values = c.read_values(&refs).map_err(e)?;
+        Ok(format!(
+            "{} of {} tags read by name",
+            values.len(),
+            refs.len()
+        ))
+    });
+    run(client, "byte read", &mut |c| {
+        let db = first_db.ok_or("skip: no data block")?;
+        let data = c.db_read(db, 0, 1).map_err(e)?;
+        Ok(format!("DB{db}.DBB0 read, {} byte", data.len()))
+    });
+    let sequences: Vec<String> = tags
+        .iter()
+        .filter(|t| t.array_dimensions.is_empty())
+        .take(3)
+        .map(|t| t.access_sequence.clone())
+        .collect();
+    run(client, "subscription", &mut |c| {
+        if sequences.is_empty() {
+            return Err("skip: no scalar tags browsed".into());
+        }
+        let items = sequences
+            .iter()
+            .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let settings = SubscriptionSettings {
+            cycle_ms: 100,
+            ..SubscriptionSettings::default()
+        };
+        let id = c.create_subscription(&items, settings).map_err(e)?;
+        let first = c.receive_subscription_notification(Some(id), Duration::from_secs(10));
+        let deleted = c.delete_subscription(id);
+        let first = first.map_err(e)?;
+        deleted.map_err(e)?;
+        Ok(format!(
+            "{} values, {} errors in the first notification",
+            first.values.len(),
+            first.errors.len()
+        ))
+    });
+    run(client, "alarm subscription", &mut |c| {
+        let id = c.create_alarm_subscription(None, None, 10).map_err(e)?;
+        c.delete_alarm_subscription(id).map_err(e)?;
+        Ok("created and deleted".into())
+    });
+    run(client, "active alarms", &mut |c| {
+        Ok(format!("{} alarms", c.read_alarms(None).map_err(e)?.len()))
+    });
+    run(client, "scratch write", &mut |c| {
+        let (db, offset) = write.ok_or("skip: no --write DB:OFFSET given")?;
+        let before = c.db_read(db, offset, 1).map_err(e)?;
+        let changed = [!before[0]];
+        c.db_write(db, offset, &changed).map_err(e)?;
+        let read_back = c.db_read(db, offset, 1).map_err(e);
+        c.db_write(db, offset, &before).map_err(e)?;
+        let restored = c.db_read(db, offset, 1).map_err(e)?;
+        if read_back? != changed || restored != before {
+            return Err("the byte did not read back as written".into());
+        }
+        Ok(format!(
+            "DB{db}.DBB{offset} written, read back and restored"
+        ))
+    });
+
+    println!(
+        "### s7commplus-rust {} acceptance",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!();
+    println!("- os: {} {}", std::env::consts::OS, std::env::consts::ARCH);
+    if let Some(device) = client.device_info() {
+        println!("- device: {} {}", device.order_number, device.firmware);
+    }
+    println!();
+    println!("| scenario | result | detail |");
+    println!("|---|---|---|");
+    for o in &outcomes {
+        println!("| {} | {} | {} |", o.name, o.status, o.detail);
+    }
+    let failed = outcomes.iter().filter(|o| o.status == "FAIL").count();
+    if failed > 0 {
+        return Err(format!("{failed} scenario(s) failed"));
+    }
+    Ok(())
 }

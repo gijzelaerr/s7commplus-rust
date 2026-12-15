@@ -28,6 +28,11 @@ pub struct TlsOptions {
     pub certificate_sha256: Option<[u8; 32]>,
     /// A client certificate chain and its key, both PEM.
     pub client_certificate: Option<(PathBuf, PathBuf)>,
+    /// Append the session's TLS secrets to the file that the `SSLKEYLOGFILE`
+    /// environment variable names, in the NSS key log format, so that Wireshark can
+    /// decrypt a capture. Off by default; without the variable it does nothing. Anyone
+    /// with that file can read the session, including its password legitimation.
+    pub key_log: bool,
 }
 
 /// The exporter label and length of the OMS secret.
@@ -218,6 +223,9 @@ fn config(options: &TlsOptions) -> Result<ClientConfig> {
         None => builder.with_no_client_auth(),
     };
     config.resumption = rustls::client::Resumption::disabled();
+    if options.key_log {
+        config.key_log = Arc::new(rustls::KeyLogFile::new());
+    }
     Ok(config)
 }
 

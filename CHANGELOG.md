@@ -7,6 +7,8 @@ The first release.
 - Sessions over plain S7CommPlus V1, the V1 SessionKey handshake (S7-1200/1500 key families 00 and 01,
   with V3 HMAC frames and session-key renewal, and S7-PLCSIM's P-256 key family 03), and TLS (V2/V3) with certificate pinning or a CA.
 - Password legitimation: legacy SHA-1, AES/OMS over TLS, and V1 SessionKey.
+- `TlsOptions::key_log` writes the TLS secrets to `SSLKEYLOGFILE` for Wireshark.
+- `s7commplus-cli … acceptance` runs the safe real-PLC checks and prints a Markdown report.
 - Reads and writes of data blocks and the I/Q/M areas, batched to the PLC's limits.
 - Symbolic access: `browse`, typed `read_value`/`write_value`, raw `read_tag`/`write_tag`, and program-change
   detection.

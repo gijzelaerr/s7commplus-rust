@@ -1,10 +1,10 @@
 //! Alarm notifications, following lean-s7commplus `Alarm.lean`
 //! (s7commplus `alarm.parse_alarm_notification`).
 
+use crate::DecodeError;
 use crate::cursor::Cursor;
 use crate::notification::{self, Notification};
-use crate::tree::{decode_tree, Item, Object};
-use crate::DecodeError;
+use crate::tree::{Item, Object, decode_tree};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -126,7 +126,7 @@ pub fn alarm_subscription_request(
 ) -> Result<Vec<u8>, crate::subscription::InvalidArgument> {
     use crate::message::ids;
     use crate::pvalue::datatype;
-    use crate::subscription::{attribute, element, scalar, sub_ids, wstring, InvalidArgument};
+    use crate::subscription::{InvalidArgument, attribute, element, scalar, sub_ids, wstring};
     use crate::vlq;
     if !(-1..=255).contains(&credit_limit) {
         return Err(InvalidArgument(
@@ -573,13 +573,13 @@ fn format_spec(spec: &str, value: &Associated) -> Option<String> {
     if left {
         out.push_str(prefix);
         out.push_str(&digits);
-        out.extend(core::iter::repeat(' ').take(pad));
+        out.extend(core::iter::repeat_n(' ', pad));
     } else if zero && numeric {
         out.push_str(prefix);
-        out.extend(core::iter::repeat('0').take(pad));
+        out.extend(core::iter::repeat_n('0', pad));
         out.push_str(&digits);
     } else {
-        out.extend(core::iter::repeat(' ').take(pad));
+        out.extend(core::iter::repeat_n(' ', pad));
         out.push_str(prefix);
         out.push_str(&digits);
     }

@@ -5,12 +5,12 @@ use s7commplus::alarm::{self, attr};
 use s7commplus::cursor::Cursor;
 use s7commplus::notification::{self, Notification, NotificationItem};
 use s7commplus::tree::{Item, Value};
-use s7commplus::{legitimation, pvalue, typeinfo, DecodeError};
+use s7commplus::{DecodeError, legitimation, pvalue, typeinfo};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufWriter, Write};
 
 fn parse_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -114,10 +114,10 @@ fn alarm_text(n: &alarm::AlarmNotification) -> Option<String> {
     let mut views = Vec::new();
     if let Some(section) = &n.alarms {
         for object in &section.objects {
-            if let Some(Item::ObjectStart { class_id, .. }) = object.first() {
-                if *class_id == alarm::ALARM_CLASS_ID {
-                    views.push(alarm_view(object)?);
-                }
+            if let Some(Item::ObjectStart { class_id, .. }) = object.first()
+                && *class_id == alarm::ALARM_CLASS_ID
+            {
+                views.push(alarm_view(object)?);
             }
         }
     }

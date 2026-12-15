@@ -2,10 +2,10 @@
 //! `write_tag`, `read_value` and `write_value` resolve names in, as s7commplus
 //! `catalog.py` builds it.
 
-use crate::browse::{softdatatype as sdt, VarInfo};
+use crate::browse::{VarInfo, softdatatype as sdt};
 use crate::message::ItemAddress;
-use crate::pvalue::{datatype as dt, PValue};
-use crate::tree::{array_element_size, Value};
+use crate::pvalue::{PValue, datatype as dt};
+use crate::tree::{Value, array_element_size};
 use crate::values::{self, TagValue, ValueError};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -78,7 +78,7 @@ pub fn write_value(form: WriteForm, raw: &[u8]) -> Result<Value, ValueError> {
     let datatype = match form {
         WriteForm::Array(element) => {
             let size = array_element_size(element);
-            if size == 0 || raw.len() % size != 0 {
+            if size == 0 || !raw.len().is_multiple_of(size) {
                 return Err(ValueError::Range(format!(
                     "array data of datatype {element:#x} must be a multiple of {size} bytes, got {}",
                     raw.len()
@@ -117,7 +117,7 @@ pub fn write_value(form: WriteForm, raw: &[u8]) -> Result<Value, ValueError> {
         other => {
             return Err(ValueError::Type(format!(
                 "no write encoding for PValue datatype {other:#x}"
-            )))
+            )));
         }
     };
     Ok(Value::Scalar(scalar))

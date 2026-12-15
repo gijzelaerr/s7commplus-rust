@@ -6,7 +6,7 @@
 //! bytes, and a WSTRING is a length and the UTF-8 bytes.
 
 use crate::cursor::Cursor;
-use crate::{vlq, DecodeError};
+use crate::{DecodeError, vlq};
 use alloc::vec::Vec;
 
 /// Datatype bytes.

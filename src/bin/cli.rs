@@ -1,6 +1,6 @@
 //! A command-line client, read-only unless a write command is given.
 //!
-//! usage: s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]
+//! usage: `s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]`
 //!
 //! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --password P, --username U,
 //! --max-items N, --max-request-bytes N, --timeout SECONDS,
@@ -67,7 +67,7 @@ fn hex(data: &[u8]) -> String {
 }
 
 fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(format!("odd-length hex {text:?}"));
     }
     (0..text.len())
@@ -675,7 +675,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             return Err(format!(
                 "unknown command or arguments: {command} {}",
                 operands.join(" ")
-            ))
+            ));
         }
     }
     Ok(())

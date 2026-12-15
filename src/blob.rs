@@ -9,8 +9,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
 /// The identity of a preset dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,12 +329,11 @@ pub fn preset_headers(data: &[u8]) -> Vec<(usize, Preset)> {
         if window[0] == 0x78
             && window[1] & 0x20 != 0
             && u16::from_be_bytes([window[0], window[1]]) % 31 == 0
-        {
-            if let Some(p) = preset(u32::from_be_bytes([
+            && let Some(p) = preset(u32::from_be_bytes([
                 window[2], window[3], window[4], window[5],
-            ])) {
-                out.push((position, p));
-            }
+            ]))
+        {
+            out.push((position, p));
         }
     }
     out
@@ -386,10 +385,10 @@ pub fn find_and_decompress(data: &[u8]) -> Option<String> {
         [0x78, 0x9c],
         [0x78, 0xda],
     ] {
-        if let Some(position) = data.windows(2).position(|w| w == magic) {
-            if let Ok(text) = decompress_blob(&data[position..]) {
-                return Some(text);
-            }
+        if let Some(position) = data.windows(2).position(|w| w == magic)
+            && let Ok(text) = decompress_blob(&data[position..])
+        {
+            return Some(text);
         }
     }
     None

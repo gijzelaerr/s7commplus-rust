@@ -2,9 +2,9 @@
 //! values (s7commplus 417562b), and struct and array assembly.
 
 use s7commplus::browse::softdatatype as sdt;
-use s7commplus::catalog::{write_form, write_value, WriteForm};
+use s7commplus::catalog::{WriteForm, write_form, write_value};
 use s7commplus::tree::Value;
-use s7commplus::values::{assemble, decode, encode, split, Date, DateTime, TagValue, ValueError};
+use s7commplus::values::{Date, DateTime, TagValue, ValueError, assemble, decode, encode, split};
 
 fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())

@@ -2,12 +2,12 @@
 //! `client.get_cpu_state`, `set_plc_operating_state`, `identification.py` and the
 //! clock functions there build and read them.
 
+use crate::DecodeError;
 use crate::cursor::Cursor;
 use crate::message::{explore_payload, get_var_substreamed_payload, set_variable_payload};
-use crate::pvalue::{self, datatype, PValue};
+use crate::pvalue::{self, PValue, datatype};
 use crate::tree::{Attr, Object, Value};
 use crate::vlq;
-use crate::DecodeError;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -259,7 +259,7 @@ pub fn add_identification_reply(
             return Err(DecodeError::Invalid {
                 offset: 0,
                 what: "expected an I&M record as a BLOB",
-            })
+            });
         }
     };
     match key {

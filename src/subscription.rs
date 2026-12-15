@@ -1,7 +1,7 @@
 //! Data-change subscriptions: the CreateObject request, notification routing and
 //! credits, as s7commplus `subscription.py` and `client.create_subscription` do them.
 
-use crate::message::{ids, put_object_qualifier, set_variable_payload, QualifierForm};
+use crate::message::{QualifierForm, ids, put_object_qualifier, set_variable_payload};
 use crate::notification::{Notification, NotificationItem};
 use crate::pvalue::datatype;
 use crate::vlq;
@@ -421,10 +421,10 @@ impl Registry {
             state.dropped += 1;
             return (false, None);
         }
-        if let Some(last) = state.last_sequence {
-            if n.sequence_number > last.saturating_add(1) {
-                state.missed += u64::from(n.sequence_number - last - 1);
-            }
+        if let Some(last) = state.last_sequence
+            && n.sequence_number > last.saturating_add(1)
+        {
+            state.missed += u64::from(n.sequence_number - last - 1);
         }
         state.last_sequence = Some(n.sequence_number);
         let tick = n.credit_tick;

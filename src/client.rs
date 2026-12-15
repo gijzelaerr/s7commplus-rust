@@ -13,9 +13,9 @@ use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
-use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
+use crate::message::{self, Assembled, ItemAddress, QualifierForm, function, ids, version};
 use crate::program::{self, BlockType, ProgramObject};
-use crate::pvalue::{datatype, PValue};
+use crate::pvalue::{PValue, datatype};
 use crate::session_key::{self, BlobDraws, KeyFamily, LegitimationDraws};
 use crate::subscription::{
     self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
@@ -290,7 +290,7 @@ fn security_key_for(
             Err(e) => {
                 return Err(Error::Protocol(format!(
                     "cannot build the SessionKey blob: {e:?}"
-                )))
+                )));
             }
         }
     };
@@ -710,7 +710,7 @@ impl Client {
                 return Err(Error::ReturnValue {
                     what: refused,
                     value,
-                })
+                });
             }
             Err(e) => return Err(e),
         };
@@ -800,7 +800,7 @@ impl Client {
                 Err(e) => {
                     return Err(Error::Protocol(format!(
                         "cannot build the legitimation answer: {e:?}"
-                    )))
+                    )));
                 }
             }
         };
@@ -997,13 +997,12 @@ impl Client {
         if !self.connected {
             return Err(Error::NotConnected);
         }
-        if let (Some(key), Some(every)) = (&self.session_key, self.session_key_renewal) {
-            if !self.renewing
-                && keyed::renews_session_key(key.family)
-                && self.session_key_since.elapsed() >= every
-            {
-                self.renew_session_key()?;
-            }
+        if let (Some(key), Some(every)) = (&self.session_key, self.session_key_renewal)
+            && !self.renewing
+            && keyed::renews_session_key(key.family)
+            && self.session_key_since.elapsed() >= every
+        {
+            self.renew_session_key()?;
         }
         let flags = if self.session_key.is_some() || flags_34(function) {
             0x34
@@ -1349,7 +1348,7 @@ impl Client {
                     None => {
                         return Err(Error::Protocol(format!(
                             "write reply names item {n} outside the request"
-                        )))
+                        )));
                     }
                 }
             }
@@ -1657,17 +1656,17 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
                 }
             }
             Item::Attribute(id, Value::Scalar(value)) => {
-                if let Some((level, _, name, number)) = &mut current {
-                    if *level == depth {
-                        match (*id, value) {
-                            (ids::OBJECT_VARIABLE_TYPE_NAME, PValue::WString(text)) => {
-                                *name = crate::program::object_name(text)
-                            }
-                            (ids::BLOCK_NUMBER, PValue::UDInt(n)) => *number = *n,
-                            // a CPU 1512SP F-1 PN FW V2.6 sends the number as a UINT
-                            (ids::BLOCK_NUMBER, PValue::UInt(n)) => *number = u32::from(*n),
-                            _ => {}
+                if let Some((level, _, name, number)) = &mut current
+                    && *level == depth
+                {
+                    match (*id, value) {
+                        (ids::OBJECT_VARIABLE_TYPE_NAME, PValue::WString(text)) => {
+                            *name = crate::program::object_name(text)
                         }
+                        (ids::BLOCK_NUMBER, PValue::UDInt(n)) => *number = *n,
+                        // a CPU 1512SP F-1 PN FW V2.6 sends the number as a UINT
+                        (ids::BLOCK_NUMBER, PValue::UInt(n)) => *number = u32::from(*n),
+                        _ => {}
                     }
                 }
             }
@@ -2037,7 +2036,7 @@ impl Client {
         if self
             .tag_catalog
             .as_ref()
-            .map_or(true, SymbolCatalog::is_empty)
+            .is_none_or(SymbolCatalog::is_empty)
         {
             self.refresh_tag_catalog()?;
         }
@@ -2155,7 +2154,7 @@ impl Client {
                         }
                         Some(Err(code)) => return Err(Error::Item(code)),
                         None => {
-                            return Err(Error::Protocol("read returned too few results".into()))
+                            return Err(Error::Protocol("read returned too few results".into()));
                         }
                     }
                 }
@@ -2263,7 +2262,7 @@ impl Client {
             _ => {
                 return Err(Error::Argument(format!(
                     "{state:?} has not been validated on a PLC; only Stop and Run are"
-                )))
+                )));
             }
         };
         let reports_state = timeout.is_some() && self.get_cpu_state()? != CpuState::Unknown;
@@ -2362,10 +2361,10 @@ impl Client {
             return Ok(true);
         }
         #[cfg(feature = "tls")]
-        if let Some(tls) = &mut self.tls {
-            if tls.has_plaintext() {
-                return Ok(true);
-            }
+        if let Some(tls) = &mut self.tls
+            && tls.has_plaintext()
+        {
+            return Ok(true);
         }
         Ok(false)
     }

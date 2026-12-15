@@ -14,7 +14,7 @@ pub mod fingerprint;
 pub mod keys;
 pub mod present;
 
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -67,7 +67,7 @@ pub const LEGITIMATION_BLOB_LENGTH: usize = 248;
 const SEED_LENGTH: usize = 60;
 
 fn hex_bytes(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())
@@ -121,7 +121,8 @@ pub fn key_id(key: &[u8]) -> [u8; 8] {
 /// The 24-byte session key: HMAC-SHA256 under the first 24 bytes of key2 over the
 /// challenge's fingerprint and its bytes 2 to 17, cut to 24 bytes.
 pub fn derive_session_key(key2: &[u8], challenge: &[u8]) -> [u8; 24] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key2[..24]).expect("any key length");
+    let mut mac =
+        <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&key2[..24]).expect("any key length");
     mac.update(&fingerprint::fingerprint_challenge(challenge));
     mac.update(&challenge[2..18]);
     let digest = mac.finalize().into_bytes();
@@ -297,7 +298,7 @@ pub struct BlobDraws {
 #[cfg(feature = "std")]
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    getrandom::getrandom(&mut out).expect("operating system random number generator");
+    getrandom::fill(&mut out).expect("operating system random number generator");
     out
 }
 

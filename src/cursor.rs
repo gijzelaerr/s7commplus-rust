@@ -1,7 +1,7 @@
 //! A bounded reader over a byte slice, as lean-s7's `Cursor`: every read checks the
 //! remaining length first and never indexes past the input.
 
-use crate::{vlq, DecodeError};
+use crate::{DecodeError, vlq};
 
 /// A position in a byte slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

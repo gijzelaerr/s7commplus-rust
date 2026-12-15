@@ -3,7 +3,7 @@
 #![cfg(feature = "std")]
 
 use s7commplus::session_key::{
-    self, checksum, curve, fingerprint, present, BlobDraws, KeyFamily, LegitimationDraws,
+    self, BlobDraws, KeyFamily, LegitimationDraws, checksum, curve, fingerprint, present,
 };
 use serde_json::Value;
 
@@ -66,9 +66,9 @@ fn key_derivation_known_answers() {
     let v = vectors();
     for case in cases(&v, "fingerprint") {
         assert_eq!(
-            to_hex(&fingerprint::fingerprint_challenge(
-                &hex(&case["challenge"])
-            )),
+            to_hex(&fingerprint::fingerprint_challenge(&hex(
+                &case["challenge"]
+            ))),
             case["out"].as_str().unwrap()
         );
     }

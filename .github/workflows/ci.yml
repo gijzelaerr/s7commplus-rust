@@ -16,6 +16,14 @@ permissions:
   contents: read
 
 jobs:
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo test --all-features --locked
+
   build-and-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -37,6 +45,15 @@ jobs:
       - run: cargo test --features zlib-dicts
       - run: cargo clippy --no-default-features --lib -- -D warnings
       - run: cargo build --release --features zlib-dicts
+      - run: cargo build --examples
+      - name: Docs build without warnings
+        if: runner.os == 'Linux'
+        run: cargo doc --no-deps --features zlib-dicts
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: The crate packages
+        if: runner.os == 'Linux'
+        run: cargo package --locked
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

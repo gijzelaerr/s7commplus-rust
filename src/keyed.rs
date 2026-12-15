@@ -6,7 +6,7 @@
 //! `Integrity.lean`, `KeyedSession.lean`); the hardware evidence behind each rule is
 //! cited there.
 
-use crate::message::{function, ids, put_object_qualifier, version, QualifierForm};
+use crate::message::{QualifierForm, function, ids, put_object_qualifier, version};
 use crate::pvalue::datatype;
 use crate::session_key::{self, KeyFamily};
 use crate::vlq;
@@ -44,7 +44,7 @@ impl core::fmt::Debug for SessionKey {
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("any key length");
     for part in parts {
         mac.update(part);
     }
@@ -81,11 +81,11 @@ fn continue_sha256(digest: &[u8; 32], data: &[u8], total: u64) -> [u8; 32] {
         0,
     );
     raw.extend_from_slice(&(total * 8).to_be_bytes());
-    let blocks: Vec<sha2::digest::generic_array::GenericArray<u8, sha2::digest::typenum::U64>> =
-        raw.chunks_exact(64)
-            .map(|chunk| *sha2::digest::generic_array::GenericArray::from_slice(chunk))
-            .collect();
-    sha2::compress256(&mut state, &blocks);
+    let blocks: Vec<[u8; 64]> = raw
+        .chunks_exact(64)
+        .map(|chunk| chunk.try_into().expect("64-byte chunk"))
+        .collect();
+    sha2::block_api::compress256(&mut state, &blocks);
     let mut out = [0u8; 32];
     for (i, word) in state.iter().enumerate() {
         out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
@@ -311,11 +311,7 @@ pub fn activation_payload(session_id: u32, sequence: u16) -> Vec<u8> {
 /// The fill bytes after the IntegrityId of a V1 challenge read: 3 on an S7-1200, 4
 /// otherwise.
 pub fn challenge_read_tail(family: KeyFamily) -> usize {
-    if family == KeyFamily::S71200 {
-        3
-    } else {
-        4
-    }
+    if family == KeyFamily::S71200 { 3 } else { 4 }
 }
 
 /// The GetVarSubstreamed that reads the legitimation challenge (address 303). An
@@ -473,12 +469,8 @@ mod tests {
             0x5be0cd19,
         ];
         state.copy_from_slice(&iv);
-        sha2::compress256(
-            &mut state,
-            &[*sha2::digest::generic_array::GenericArray::from_slice(
-                &first,
-            )],
-        );
+        let block: [u8; 64] = first[..].try_into().unwrap();
+        sha2::block_api::compress256(&mut state, &[block]);
         let mut digest = [0u8; 32];
         for (i, word) in state.iter().enumerate() {
             digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
@@ -521,9 +513,11 @@ mod tests {
         let mut verifier = FragmentVerifier::new(&key);
         verifier.open(&first).unwrap();
         verifier.open(&seal(&[b"two"], b"two")).unwrap();
-        assert!(verifier
-            .open(&seal(&[&first[1..33], b"three"], b"three"))
-            .is_err());
+        assert!(
+            verifier
+                .open(&seal(&[&first[1..33], b"three"], b"three"))
+                .is_err()
+        );
 
         let mut verifier = FragmentVerifier::new(&key);
         verifier.open(&first).unwrap();

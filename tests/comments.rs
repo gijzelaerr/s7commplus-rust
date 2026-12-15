@@ -1,6 +1,6 @@
 //! Comment resolution, with the cases of s7commplus tests/test_comments.py.
 
-use s7commplus::comments::{resolve_id_path, BlockInterface, Comments, Texts};
+use s7commplus::comments::{BlockInterface, Comments, Texts, resolve_id_path};
 use std::collections::BTreeMap;
 
 fn texts(pairs: &[(&str, &str)]) -> Texts {

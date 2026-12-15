@@ -67,7 +67,7 @@ pub fn oms_version(raw: &[u8]) -> Option<(u32, Option<u32>)> {
 
 /// `V1`..`V7` for the OMS session versions 64..448, `OMS <value>` otherwise.
 pub fn oms_version_name(value: u32) -> String {
-    if value % 64 == 0 && (64..=448).contains(&value) {
+    if value.is_multiple_of(64) && (64..=448).contains(&value) {
         format!("V{}", value / 64)
     } else {
         format!("OMS {value}")

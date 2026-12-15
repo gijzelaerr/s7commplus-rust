@@ -3,7 +3,7 @@
 //! GetVarSubstreamed, and the legitimation exchange a firmware expects.
 
 use crate::cursor::Cursor;
-use crate::{vlq, DecodeError};
+use crate::{DecodeError, vlq};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,10 +28,11 @@ impl LegitimationMode {
 /// Where a value starts after a return value: at the cursor when `header` accepts the
 /// flags and datatype there, else after a single zero marker.
 fn value_start(header: impl Fn(u8, u8) -> bool, cursor: &mut Cursor) {
-    if let Some((flags, dt)) = cursor.peek2() {
-        if !header(flags, dt) && flags == 0 {
-            let _ = cursor.skip(1);
-        }
+    if let Some((flags, dt)) = cursor.peek2()
+        && !header(flags, dt)
+        && flags == 0
+    {
+        let _ = cursor.skip(1);
     }
 }
 

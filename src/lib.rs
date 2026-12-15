@@ -1,7 +1,110 @@
-//! Unofficial S7CommPlus (S7-1200 and S7-1500).
+//! An unofficial client for the Siemens S7CommPlus protocol, which S7-1200 and S7-1500
+//! PLCs speak.
 //!
-//! The codecs are checked against the lean-s7commplus conformance corpus. The codec core
-//! is `no_std` with `alloc`; the client lives behind the `std` feature.
+//! This is the package `s7commplus-rust`; its library is imported as `s7commplus`.
+//! It is not affiliated with Siemens. Test it only against an isolated controller that
+//! is not safety-critical.
+//!
+//! # Connecting
+//!
+//! [`Client::connect`] opens a session with the options in [`ConnectOptions`]. Without
+//! TLS it speaks S7CommPlus V1 and runs the V1 SessionKey handshake when the PLC asks
+//! for one. With [`ConnectOptions::tls`] set it runs TLS inside COTP (V2/V3), as
+//! S7-1200 FW ≥ V4.3 and S7-1500 FW ≥ V2.9 with secure communication require.
+//!
+//! ```no_run
+//! use s7commplus::{Client, ConnectOptions};
+//!
+//! let mut client = Client::connect("192.168.0.10", &ConnectOptions::default())?;
+//! let bytes = client.db_read(1, 0, 4)?;
+//! client.db_write(1, 0, &[1, 2, 3, 4])?;
+//! client.disconnect();
+//! # Ok::<(), s7commplus::Error>(())
+//! ```
+//!
+//! A PLC protected by a password needs [`ConnectOptions::password`] (and
+//! [`ConnectOptions::username`] for a UMAC user). The client chooses the legitimation
+//! the firmware supports: the legacy SHA-1 challenge, the AES/OMS exchange over TLS, or
+//! the V1 SessionKey legitimation.
+//!
+//! ```no_run
+//! use s7commplus::tls::TlsOptions;
+//! use s7commplus::{Client, ConnectOptions};
+//!
+//! let options = ConnectOptions {
+//!     tls: Some(TlsOptions {
+//!         certificate_sha256: Some([0; 32]), // the PLC certificate's SHA-256
+//!         ..TlsOptions::default()
+//!     }),
+//!     password: Some("secret".into()),
+//!     ..ConnectOptions::default()
+//! };
+//! let mut client = Client::connect("192.168.0.10", &options)?;
+//! # Ok::<(), s7commplus::Error>(())
+//! ```
+//!
+//! # Reading and writing
+//!
+//! - By address: [`Client::db_read`], [`Client::db_write`], [`Client::db_read_multi`],
+//!   [`Client::area_read`] and [`Client::area_write`] for the I, Q and M areas. Batches
+//!   are split to the PLC's request limits.
+//! - By name: [`Client::browse`] lists the symbolic tags of the program. Then
+//!   [`Client::read_value`] and [`Client::write_value`] read and write a tag, struct or
+//!   array as a [`values::TagValue`], and [`Client::read_tag`] and
+//!   [`Client::write_tag`] read and write its raw bytes.
+//!   [`Client::refresh_caches_if_program_changed`] notices a download.
+//!
+//! ```no_run
+//! # use s7commplus::{Client, ConnectOptions};
+//! # let mut client = Client::connect("192.168.0.10", &ConnectOptions::default())?;
+//! use s7commplus::values::TagValue;
+//!
+//! let speed = client.read_value("Motor.speed")?;
+//! client.write_value("Motor.setpoint", &TagValue::Float(1450.0))?;
+//! # Ok::<(), s7commplus::Error>(())
+//! ```
+//!
+//! # Subscriptions and alarms
+//!
+//! [`Client::create_subscription`] has the PLC send the values of the items it lists
+//! when they change. Read them with [`Client::receive_subscription_notification`] or
+//! [`Client::subscription_notifications`], or register
+//! [`Client::add_subscription_callback`]. The client replenishes the notification
+//! credits itself. [`Client::create_alarm_subscription`],
+//! [`Client::receive_alarm_notification`] and [`Client::read_alarms`] cover alarms.
+//!
+//! # The PLC and its program
+//!
+//! - **Program:** [`Client::list_datablocks`], [`Client::program_objects`],
+//!   [`Client::block_properties`], and [`Client::get_comments`] (the comments typed
+//!   in TIA Portal).
+//! - **CPU:** [`Client::get_cpu_state`] and its STOP and RUN requests,
+//!   [`Client::get_plc_time`] and its setter, [`Client::read_identification`]
+//!   (I&M data), and [`Client::device_info`].
+//! - **Connection:** [`Client::reconnect`], [`Client::resubscribe`] and
+//!   [`ConnectOptions::auto_reconnect`] recover a lost connection. Reads are retried
+//!   once; writes never are.
+//!
+//! # Features
+//!
+//! - `std` (default): the client. Without it, only the `no_std` + `alloc` codecs are
+//!   built.
+//! - `tls` (default): TLS sessions with rustls.
+//! - `zlib-dicts`: embeds the zlib preset dictionaries that the PLC uses to compress
+//!   the XML metadata behind [`Client::get_comments`], [`Client::block_properties`]
+//!   and [`Client::explore_xml`]. They are LGPL-3.0 data from S7CommPlusDriver (see
+//!   `zlib_dicts/NOTICE-S7CommPlusDriver`), so this feature is off by default and the
+//!   default build is MIT only.
+//!
+//! # How it is tested
+//!
+//! - **Codecs:** checked against the language-neutral conformance corpus generated
+//!   from the Lean model in [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus).
+//! - **Client:** tested against the emulator of the Python
+//!   [s7commplus](https://github.com/gijzelaerr/s7commplus-python) package. Its
+//!   requests are compared byte for byte with what that package sends.
+//! - **Real PLCs:** behaviour that only real PLCs show (fragmented replies, the
+//!   SessionKey families, TLS settings) follows what s7commplus verified on them.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 

@@ -1,12 +1,28 @@
 [package]
-name = "s7commplus"
-version = "0.0.1"
-edition = "2021"
-rust-version = "1.75"
+name = "s7commplus-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
 license = "MIT"
-description = "Unofficial S7CommPlus client, checked against the lean-s7commplus conformance corpus"
+description = "Unofficial client for the Siemens S7CommPlus protocol (S7-1200/S7-1500): TLS, V1 SessionKey, symbolic tags, subscriptions and alarms"
 repository = "https://github.com/gijzelaerr/s7commplus-rust"
-publish = false
+documentation = "https://docs.rs/s7commplus-rust"
+readme = "README.md"
+keywords = ["siemens", "s7", "plc", "s7commplus", "industrial"]
+categories = ["network-programming", "embedded", "no-std"]
+include = [
+    "/src",
+    "/examples",
+    "/zlib_dicts",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/LICENSE",
+    "/LICENSE-HarpoS7",
+]
+
+[package.metadata.docs.rs]
+features = ["zlib-dicts"]
 
 [features]
 default = ["std", "tls"]
@@ -27,18 +43,18 @@ path = "src/bin/decode_oracle.rs"
 required-features = ["std"]
 
 [dependencies]
-sha1 = { version = "0.10", default-features = false, optional = true }
-sha2 = { version = "0.10", default-features = false, features = ["compress"], optional = true }
-aes = { version = "0.8", optional = true }
-cbc = { version = "0.1", features = ["alloc"], optional = true }
-hmac = { version = "0.12", optional = true }
-num-bigint = { version = "0.4", default-features = false, optional = true }
+sha1 = { version = "0.11", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", features = ["alloc"], optional = true }
+hmac = { version = "0.13", optional = true }
+num-bigint = { version = "0.5", default-features = false, optional = true }
 num-traits = { version = "0.2", default-features = false, optional = true }
-getrandom = { version = "0.2", features = ["std"], optional = true }
+getrandom = { version = "0.4", features = ["std"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-roxmltree = { version = "0.20", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+roxmltree = { version = "0.21", default-features = false }
 
 [[bin]]
 name = "s7commplus-cli"

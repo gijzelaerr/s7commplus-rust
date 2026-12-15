@@ -3,9 +3,9 @@
 //! `Access.lean` and `Write.lean` (s7commplus `_session_core.py`, `client.py`).
 
 use crate::cursor::Cursor;
-use crate::pvalue::{datatype, PValue};
-use crate::tree::{decode_item, decode_tree, step, Frame, Item, Value};
-use crate::{vlq, DecodeError};
+use crate::pvalue::{PValue, datatype};
+use crate::tree::{Frame, Item, Value, decode_item, decode_tree, step};
+use crate::{DecodeError, vlq};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -198,7 +198,7 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
                 return Err(DecodeError::Invalid {
                     offset: offset + 1,
                     what: "fragment version differs from the first fragment",
-                })
+                });
             }
             _ => {}
         }
@@ -599,11 +599,11 @@ pub fn decode_create_object_reply(payload: &[u8]) -> Result<CreateObjectReply, D
                 version_start = Some((value_start, stack.len() - 1));
             }
             Item::StructEnd => {
-                if let Some((start, depth)) = version_start {
-                    if stack.len() == depth {
-                        reply.server_session_version = Some(data[start..cursor.offset()].to_vec());
-                        version_start = None;
-                    }
+                if let Some((start, depth)) = version_start
+                    && stack.len() == depth
+                {
+                    reply.server_session_version = Some(data[start..cursor.offset()].to_vec());
+                    version_start = None;
                 }
             }
             Item::Attribute(
@@ -732,8 +732,9 @@ mod tests {
 
     #[test]
     fn assembles_fragments() {
-        let mut stream =
-            alloc::vec![0x72, 1, 0, 2, 0xaa, 0xbb, 0x72, 1, 0, 1, 0xcc, 0x72, 1, 0, 0, 0x72];
+        let mut stream = alloc::vec![
+            0x72, 1, 0, 2, 0xaa, 0xbb, 0x72, 1, 0, 1, 0xcc, 0x72, 1, 0, 0, 0x72
+        ];
         assert_eq!(
             assemble(&stream),
             Ok(Assembled::Complete {

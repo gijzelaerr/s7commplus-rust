@@ -1,0 +1,34 @@
+# Contributing
+
+```console
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo build --release --features zlib-dicts
+python integration/run.py   # the CLI against the s7commplus emulator
+```
+
+`integration/run.py` needs the Python [s7commplus](https://github.com/gijzelaerr/s7commplus-python)
+package at the commit in `S7COMMPLUS_PIN`:
+
+```console
+pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus-python@$(cat S7COMMPLUS_PIN)"
+```
+
+The codecs must also pass the lean-s7commplus conformance corpus at the commit in `CORPUS_PIN`, for
+the decoder kinds listed in `CORPUS_KINDS`:
+
+```console
+git clone https://github.com/gijzelaerr/lean-s7commplus .corpus && git -C .corpus checkout "$(cat CORPUS_PIN)"
+python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" target/release/s7commplus-decode-oracle
+```
+
+A scheduled workflow opens a pull request when the corpus changes. A protocol bug is fixed first as a
+corpus case in lean-s7commplus, so it fails here, in the other ports and in the Python package until each
+of them is fixed.
+
+## Releasing
+
+1. Update the version in `Cargo.toml` and add its section to `CHANGELOG.md`.
+2. Tag `vX.Y.Z` on `main` and publish a GitHub release. The release workflow checks that the tag matches
+   the version, runs the tests and publishes to crates.io.

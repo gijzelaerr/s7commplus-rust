@@ -522,6 +522,56 @@ def sessionkey_checks() -> None:
                 )
 
 
+def plcsim_checks() -> None:
+    """S7-PLCSIM's key family 03: the P-256 blob is checked byte for byte against
+    s7commplus in tests/session_key.rs; here the session runs against the emulator. The
+    emulator does not lay out PLCSIM's write replies (s7commplus server.py says so), so
+    multi-request writes are left out."""
+    fingerprint = "03:09013727CCBFBF3C"
+    key = ("--test-key2", KEY2.hex())
+    for max_response_pdu in (None, 8):
+        label = "PLCSIM family 03" + (", 8-byte fragments" if max_response_pdu else "")
+        with emulator(
+            fingerprint=fingerprint, max_response_pdu=max_response_pdu
+        ) as server:
+            info = cli(server.port, "info", flags=key)
+            expect(
+                info.returncode == 0 and f"session-key {fingerprint}" in info.stdout,
+                f"{label}: info: {info.stdout!r} {info.stderr!r}",
+            )
+            write = cli(server.port, "write", "7", "0", "0a0b0c0d", flags=key)
+            read = cli(server.port, "read", "7", "0", "4", flags=key)
+            expect(
+                write.returncode == 0 and read.stdout.strip() == "0a0b0c0d",
+                f"{label}: write and read back: {write.stderr!r} {read.stdout!r} {read.stderr!r}",
+            )
+            legitimated = cli(
+                server.port,
+                "read",
+                "1",
+                "2",
+                "4",
+                flags=key + ("--password", "secret"),
+            )
+            expect(
+                legitimated.returncode == 0
+                and legitimated.stdout.strip() == "02030405",
+                f"{label}: read after the 284-byte legitimation: {legitimated.stdout!r} {legitimated.stderr!r}",
+            )
+            renew = cli(server.port, "renew", flags=key)
+            expect(
+                renew.returncode != 0 and "renewal" in renew.stderr,
+                f"{label}: no session key renewal: {renew.stderr.strip()!r}",
+            )
+            wrong_key = cli(
+                server.port, "read", "1", "0", "1", flags=("--test-key2", "00" * 24)
+            )
+            expect(
+                wrong_key.returncode != 0,
+                f"{label}: another session key fails: {wrong_key.stderr.strip()!r}",
+            )
+
+
 def family_only_checks() -> None:
     """A PLC that names only its key family: the client tries the family's bundled keys,
     one session each, until the PLC accepts one (the third of family 01 here)."""
@@ -1148,6 +1198,7 @@ def main() -> None:
     subscription_checks("plain V1", None, ())
 
     sessionkey_checks()
+    plcsim_checks()
     family_only_checks()
     for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
         subscription_checks(

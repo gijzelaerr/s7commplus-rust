@@ -1,6 +1,7 @@
 //! The V1 SessionKey handshake cryptography for real S7-1200 and S7-1500 controllers
 //! (key families 01 and 00): the 180-byte SecurityKey blob, the session key, and the
-//! 248-byte answer to the password legitimation challenge.
+//! 248-byte answer to the password legitimation challenge. S7-PLCSIM's family 03 is in
+//! [`plcsim`].
 //!
 //! Ported from s7commplus `v1_session_key/` and lean-s7commplus `Blob.lean`,
 //! `KeyDerivation.lean` and `SessionKey.lean`. Those port bonk-dev/HarpoS7
@@ -12,6 +13,7 @@ pub mod checksum;
 pub mod curve;
 pub mod fingerprint;
 pub mod keys;
+pub mod plcsim;
 pub mod present;
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -319,8 +321,10 @@ impl BlobDraws {
 /// Why a blob could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobError {
-    /// The key family is not 00 or 01.
+    /// The key family is not 00 or 01 (PLCSIM's family 03 has its own [`plcsim`] builders).
     UnsupportedFamily,
+    /// The public key is not a point on the curve.
+    BadPublicKey,
     /// The public key or challenge is too short.
     ShortInput,
     /// The ladder input gave the point at infinity (negligible; draw again).

@@ -7,7 +7,8 @@
 An unofficial Rust client for the Siemens S7CommPlus protocol that S7-1200 and S7-1500
 PLCs speak. It is pure Rust and needs no native libraries:
 
-- connects over plain V1, the V1 SessionKey handshake, or TLS (V2/V3), with password legitimation
+- connects over plain V1, the V1 SessionKey handshake (S7-1200, S7-1500 and S7-PLCSIM keys), or TLS
+  (V2/V3), with password legitimation
 - reads and writes data blocks and the I/Q/M areas, and symbolic tags by name as typed values
 - covers data subscriptions, alarms, CPU state, clock, identification, block properties and TIA comments
 

@@ -13,6 +13,10 @@ default = ["std", "tls"]
 std = ["dep:sha1", "dep:sha2", "dep:aes", "dep:cbc", "dep:hmac", "dep:num-bigint", "dep:num-traits", "dep:getrandom"]
 # TLS sessions (V2/V3) and the new legitimation exchange, with rustls.
 tls = ["std", "dep:rustls", "dep:rustls-pki-types"]
+# Embeds the 19 zlib preset dictionaries the PLC compresses its XML metadata against
+# (comments, IdentES): LGPL-3.0-or-later data from S7CommPlusDriver, see
+# zlib_dicts/NOTICE-S7CommPlusDriver. Off by default so the default build is MIT only.
+zlib-dicts = []
 
 [lib]
 name = "s7commplus"
@@ -33,6 +37,8 @@ num-traits = { version = "0.2", default-features = false, optional = true }
 getrandom = { version = "0.2", features = ["std"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+roxmltree = { version = "0.20", default-features = false }
 
 [[bin]]
 name = "s7commplus-cli"

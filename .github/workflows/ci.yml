@@ -6,12 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
-# The account runs at most five macOS jobs at once across all its repositories, so a
-# branch push and its pull request must not both queue one, and a new push cancels the
-# run it supersedes.
+# macOS runners are limited across the account: run a branch once (as its pull
+# request), and drop a run that a newer push replaced.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,7 +34,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release
+      - run: cargo test --features zlib-dicts
+      - run: cargo clippy --no-default-features --lib -- -D warnings
+      - run: cargo build --release --features zlib-dicts
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

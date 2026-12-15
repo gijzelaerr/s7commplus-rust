@@ -5,12 +5,16 @@
 //! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
 //! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
+use crate::block_properties::{self, BlockProperties};
+use crate::browse::{self, VarInfo};
+use crate::catalog::{SymbolCatalog, SymbolicTag};
 use crate::cursor::Cursor;
 use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, function, ids, version, Assembled, ItemAddress, QualifierForm};
+use crate::program::{self, BlockType, ProgramObject};
 use crate::pvalue::{datatype, PValue};
 use crate::session_key::{self, BlobDraws, KeyFamily, LegitimationDraws};
 use crate::subscription::{
@@ -19,8 +23,8 @@ use crate::subscription::{
 };
 use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
-use crate::typeinfo::VartypeElement;
-use std::collections::{BTreeSet, VecDeque};
+use crate::values::{self, TagValue};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tls")]
@@ -100,6 +104,13 @@ pub struct DataBlock {
     pub number: u32,
 }
 
+/// A block by name or number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRef<'a> {
+    Name(&'a str),
+    Number(u16),
+}
+
 /// One item of a multi-item data-block read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbRange {
@@ -151,6 +162,22 @@ pub struct Client {
     alarm_frames: VecDeque<Vec<u8>>,
     change_counter: u8,
     relation_id: u32,
+    /// The browsed tags `read_tag` and the other name-based operations resolve in.
+    tag_catalog: Option<SymbolCatalog>,
+    /// The data-block list (name, number, RID) the catalog was browsed from.
+    block_signature: Option<Vec<(String, u32, u32)>>,
+    /// Modification time of each browsed data block's type info, where reported.
+    type_info_times: BTreeMap<u32, Vec<u8>>,
+    /// Type-info objects whose time the PLC does not answer a filtered EXPLORE for:
+    /// checked by the data-block list only.
+    type_info_unanswered: BTreeSet<u32>,
+    /// The host and options of `connect`, for `reconnect`.
+    host: String,
+    options: ConnectOptions,
+    /// Reconnects so far.
+    generation: u64,
+    /// Data subscriptions live when the previous session ended, for `resubscribe`.
+    lost_subscriptions: Vec<(u32, Vec<SubscriptionItem>, SubscriptionSettings)>,
     /// Most items per multi-item request.
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
@@ -220,19 +247,6 @@ fn names_s7_1500(server_session_version: &[u8]) -> bool {
                 && w[pattern.len() + 1] == b'-'
         })
     })
-}
-
-#[cfg(test)]
-mod names_s7_1500_tests {
-    #[test]
-    fn order_numbers() {
-        assert!(super::names_s7_1500(
-            b"\x00\x15\x1b1;6ES7 512-1SK01-0AB0 ;V1.8"
-        ));
-        assert!(super::names_s7_1500(b"1;6AG1 511-1AK02-2AB0 ;V2.9"));
-        assert!(!super::names_s7_1500(b"1;6ES7 215-1AG40-0XB0 ;V4.2"));
-        assert!(!super::names_s7_1500(b"1;6ES7 51"));
-    }
 }
 
 /// The 24-byte session key and the SecurityKey struct for a challenge, with fresh
@@ -365,6 +379,14 @@ impl Client {
             alarm_subscriptions: BTreeSet::new(),
             retired_alarm_subscriptions: BTreeSet::new(),
             alarm_frames: VecDeque::new(),
+            tag_catalog: None,
+            block_signature: None,
+            type_info_times: BTreeMap::new(),
+            type_info_unanswered: BTreeSet::new(),
+            host: host.to_string(),
+            options: options.clone(),
+            generation: 0,
+            lost_subscriptions: Vec::new(),
             change_counter: 1,
             relation_id: subscription::FIRST_RELATION_ID,
             max_items_per_request: options.max_items_per_request,
@@ -1391,11 +1413,7 @@ impl Client {
     /// EXPLOREs an object for the given attributes of its children (all when empty) and
     /// returns the object trees of the reply.
     pub fn explore(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Vec<Vec<Item>>> {
-        let reply = self.request(
-            function::EXPLORE,
-            &message::explore_payload(explore_id, attributes),
-            5,
-        )?;
+        let reply = self.explore_raw(explore_id, attributes)?;
         message::explore_trees(&reply).map_err(|e| match e {
             crate::DecodeError::Remote(value) => Error::ReturnValue {
                 what: "EXPLORE",
@@ -1403,6 +1421,52 @@ impl Client {
             },
             other => Error::Decode(other),
         })
+    }
+
+    /// EXPLOREs an object and returns the reply payload undecoded, its return value
+    /// first.
+    pub fn explore_raw(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Vec<u8>> {
+        self.request(
+            function::EXPLORE,
+            &message::explore_payload(explore_id, attributes),
+            5,
+        )
+    }
+
+    /// EXPLOREs an object and decompresses the first zlib stream of the reply: XML
+    /// metadata such as interface descriptions and comments. `None` when the reply holds
+    /// no stream that decompresses; streams compressed against a preset dictionary need
+    /// the `zlib-dicts` feature.
+    pub fn explore_xml(&mut self, explore_id: u32, attributes: &[u32]) -> Result<Option<String>> {
+        let reply = self.explore_raw(explore_id, attributes)?;
+        match message::return_value(&reply)? {
+            0 => Ok(crate::blob::find_and_decompress(&reply)),
+            value => Err(Error::ReturnValue {
+                what: "EXPLORE",
+                value,
+            }),
+        }
+    }
+
+    /// The comments typed in TIA Portal for every data block and process area, keyed by
+    /// the names [`Client::browse`] returns. One EXPLORE of the program gives the name,
+    /// interface and comments of every block; an object whose documents are corrupt is
+    /// skipped. `max_comments` caps the names over every block and copy of a block, and
+    /// `max_depth` the levels of blocks typed with blocks (s7commplus uses 1 000 000 and
+    /// 64). The documents are compressed against preset dictionaries, so without the
+    /// `zlib-dicts` feature this finds none. Experimental: s7commplus verified it on
+    /// S7-1200 and S7-1500 V2 TLS sessions only.
+    pub fn get_comments(
+        &mut self,
+        max_comments: usize,
+        max_depth: usize,
+    ) -> Result<crate::comments::Comments> {
+        let trees = self.explore(ids::THE_PLC_PROGRAM, &crate::comments::ATTRIBUTES)?;
+        let mut collector = crate::comments::CommentCollector::new();
+        collector.add(&trees);
+        collector
+            .resolve(max_comments, max_depth)
+            .map_err(|e| Error::Protocol(e.to_string()))
     }
 
     /// The data blocks of the PLC program.
@@ -1418,13 +1482,58 @@ impl Client {
         Ok(out)
     }
 
+    /// Every object of the PLC program: blocks, UDTs and the objects that contain them,
+    /// children before their parent. Sends the EXPLORE of `list_datablocks`.
+    pub fn program_objects(&mut self) -> Result<Vec<ProgramObject>> {
+        let trees = self.explore(
+            ids::THE_PLC_PROGRAM,
+            &[ids::OBJECT_VARIABLE_TYPE_NAME, ids::BLOCK_NUMBER],
+        )?;
+        Ok(program::program_objects(&trees))
+    }
+
+    /// The properties TIA Portal shows for a block: sizes, times, title, comment and
+    /// header ([`BlockProperties`]). Sends one EXPLORE of the block; a data block given
+    /// by name, and an FB, FC or OB, are looked up in [`Client::program_objects`] first.
+    /// An OB is found only as a program-cycle (2647) or cyclic-interrupt (2640) OB.
+    pub fn block_properties(
+        &mut self,
+        block: BlockRef<'_>,
+        block_type: BlockType,
+    ) -> Result<BlockProperties> {
+        let rid = match (block, block_type) {
+            (BlockRef::Number(0), _) => {
+                return Err(Error::Argument("a block number is 1 to 65535".into()));
+            }
+            (BlockRef::Number(n), BlockType::Db) => ids::DB_ACCESS_AREA_BASE | u32::from(n),
+            (block, _) => {
+                // FBs sit in more than one RID area, so their RID is looked up.
+                let objects = self.program_objects()?;
+                objects
+                    .iter()
+                    .find(|o| {
+                        o.block_type() == Some(block_type)
+                            && (block_type != BlockType::Db || o.is_datablock())
+                            && match block {
+                                BlockRef::Name(name) => o.name == name,
+                                BlockRef::Number(n) => o.block_number == Some(u32::from(n)),
+                            }
+                    })
+                    .map(|o| o.rid)
+                    .ok_or_else(|| Error::Argument(format!("no {} {block:?}", block_type.name())))?
+            }
+        };
+        let trees = self.explore(rid, &block_properties::ATTRIBUTES)?;
+        block_properties::parse(&trees, rid).map_err(|e| Error::Protocol(format!("{e:?}")))
+    }
+
     /// The type objects of the type-information container: relation id, vartypes and
     /// names of their members.
     pub fn type_information(&mut self) -> Result<Vec<TypeObject>> {
         let trees = self.explore(ids::TYPE_INFO_CONTAINER, &[])?;
         let mut out = Vec::new();
         for items in &trees {
-            collect_type_objects(items, &mut out);
+            browse::collect_type_objects(items, &mut out);
         }
         Ok(out)
     }
@@ -1455,33 +1564,10 @@ impl Drop for Client {
     }
 }
 
-/// A type object of the type-information container.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TypeObject {
-    pub relation_id: u32,
-    pub vartypes: Vec<VartypeElement>,
-    pub names: Vec<String>,
-}
-
-fn name_text(name: &[u8]) -> String {
-    String::from_utf8_lossy(name).into_owned()
-}
+pub use crate::browse::TypeObject;
 
 /// A block name: UTF-16BE when it contains a zero byte (the emulator), one byte per
 /// character otherwise (an S7-1500), as s7commplus decides.
-fn block_name(raw: &[u8]) -> String {
-    let text = if raw.contains(&0) {
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        raw.iter().map(|&b| char::from(b)).collect()
-    };
-    text.trim_end_matches('\0').to_string()
-}
-
 fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
     // (depth of the block, relation id, name, number)
     let mut current: Option<(usize, u32, String, u32)> = None;
@@ -1503,7 +1589,7 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
                     if *level == depth {
                         match (*id, value) {
                             (ids::OBJECT_VARIABLE_TYPE_NAME, PValue::WString(text)) => {
-                                *name = block_name(text)
+                                *name = crate::program::object_name(text)
                             }
                             (ids::BLOCK_NUMBER, PValue::UDInt(n)) => *number = *n,
                             // a CPU 1512SP F-1 PN FW V2.6 sends the number as a UINT
@@ -1532,33 +1618,458 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
     }
 }
 
-fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
-    let mut stack: Vec<TypeObject> = Vec::new();
-    for item in items {
-        match item {
-            Item::ObjectStart { relation_id, .. } => stack.push(TypeObject {
-                relation_id: *relation_id,
-                vartypes: Vec::new(),
-                names: Vec::new(),
-            }),
-            Item::Vartypes(list) => {
-                if let Some(top) = stack.last_mut() {
-                    top.vartypes = list.elements().cloned().collect();
+/// Symbolic browse.
+impl Client {
+    /// The type-info RID of a data block, from a read of its LID 1; `None` when the
+    /// block has no readable value (a load-memory-only DB).
+    fn type_info_rid(&mut self, block_rid: u32) -> Result<Option<u32>> {
+        match self.read_symbolic(block_rid, &[1]) {
+            Ok(value) => {
+                let raw = value.raw_bytes();
+                Ok((raw.len() >= 4).then(|| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+            }
+            Err(
+                e @ (Error::Io(_)
+                | Error::Timeout
+                | Error::NotConnected
+                | Error::Protocol(_)
+                | Error::Tls(_)),
+            ) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Every readable tag of the data blocks and process areas: name, access sequence,
+    /// software datatype and offsets (s7commplus `browse()`). Some firmware (S7-1200 FW
+    /// V4.1) resets the connection after the first symbolic read of a session; a browse
+    /// step that loses the connection reconnects ([`Client::reconnect`]) and runs again,
+    /// once.
+    pub fn browse(&mut self) -> Result<Vec<VarInfo>> {
+        Ok(self.browse_layout()?.0)
+    }
+
+    /// [`Client::browse`], also returning the data-block list and the type-info
+    /// modification times that the program-change check compares.
+    #[allow(clippy::type_complexity)]
+    fn browse_layout(
+        &mut self,
+    ) -> Result<(
+        Vec<VarInfo>,
+        Vec<(String, u32, u32)>,
+        BTreeMap<u32, Vec<u8>>,
+    )> {
+        let blocks = self.list_datablocks()?;
+        let mut roots = Vec::new();
+        for block in &blocks {
+            if block.number == 0 || block.relation_id == 0 {
+                continue;
+            }
+            let rid = block.relation_id;
+            match self.with_reconnect(|client| client.type_info_rid(rid))? {
+                Some(ti) if ti != 0 => roots.push(browse::Root {
+                    name: block.name.clone(),
+                    access_id: rid,
+                    type_info_rid: ti,
+                }),
+                _ => {}
+            }
+        }
+        for (name, access_id, type_info_rid) in browse::PROCESS_AREAS {
+            roots.push(browse::Root {
+                name: name.into(),
+                access_id,
+                type_info_rid,
+            });
+        }
+        let objects = self.with_reconnect(Client::type_information)?;
+        let times = objects
+            .iter()
+            .filter(|o| roots.iter().any(|r| r.type_info_rid == o.relation_id))
+            .filter_map(|o| Some((o.relation_id, o.modification_time.clone()?)))
+            .collect();
+        Ok((
+            browse::build(&roots, &objects),
+            block_signature(&blocks),
+            times,
+        ))
+    }
+
+    /// Runs `op`; when it loses the connection, reconnects and runs it again, once.
+    fn with_reconnect<T>(&mut self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
+        match op(self) {
+            Err(Error::Io(_)) => {
+                self.reconnect()?;
+                op(self)
+            }
+            other => other,
+        }
+    }
+}
+
+/// The identity of a data-block list, for detecting a program change.
+fn block_signature(blocks: &[DataBlock]) -> Vec<(String, u32, u32)> {
+    let mut signature: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.name.clone(), b.number, b.relation_id))
+        .collect();
+    signature.sort();
+    signature
+}
+
+/// Reconnecting.
+impl Client {
+    /// Closes this session and opens a new one with the host and options of
+    /// [`Client::connect`] (legitimating with its password again). The data
+    /// subscriptions that were live are kept for [`Client::resubscribe`]; alarm
+    /// subscriptions must be created again, and notifications from the gap are lost.
+    /// The tag catalog and request limits carry over. A failed attempt leaves the
+    /// client disconnected; it can be repeated once the PLC is back.
+    pub fn reconnect(&mut self) -> Result<()> {
+        for spec in self.subscriptions.specs() {
+            if !self
+                .lost_subscriptions
+                .iter()
+                .any(|(id, _, _)| *id == spec.0)
+            {
+                self.lost_subscriptions.push(spec);
+            }
+        }
+        self.subscriptions.clear();
+        self.alarm_subscriptions.clear();
+        self.retired_alarm_subscriptions.clear();
+        self.alarm_frames.clear();
+        self.notifications.clear();
+        if self.connected {
+            self.disconnect();
+        }
+        let mut fresh = Client::connect(&self.host, &self.options)?;
+        fresh.tag_catalog = self.tag_catalog.take();
+        fresh.block_signature = self.block_signature.take();
+        fresh.type_info_times = std::mem::take(&mut self.type_info_times);
+        fresh.type_info_unanswered = std::mem::take(&mut self.type_info_unanswered);
+        fresh.lost_subscriptions = std::mem::take(&mut self.lost_subscriptions);
+        fresh.max_items_per_request = self.max_items_per_request;
+        fresh.max_request_bytes = self.max_request_bytes;
+        fresh.generation = self.generation + 1;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// How many times the client has reconnected; a change means a new session.
+    pub fn connection_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The ids of the data subscriptions lost with an earlier session and not yet
+    /// restored.
+    pub fn lost_subscription_ids(&self) -> Vec<u32> {
+        self.lost_subscriptions
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect()
+    }
+
+    /// Stops remembering the subscriptions lost with an earlier session.
+    pub fn forget_lost_subscriptions(&mut self) {
+        self.lost_subscriptions.clear();
+    }
+
+    /// Creates the data subscriptions lost with the previous session again, with their
+    /// items and settings: `Ok` maps an old id to its new one, `Err` is a subscription
+    /// the PLC refused, which stays remembered for another try.
+    pub fn resubscribe(&mut self) -> Vec<(u32, Result<u32>)> {
+        let lost = std::mem::take(&mut self.lost_subscriptions);
+        let mut results = Vec::with_capacity(lost.len());
+        for (id, items, settings) in lost {
+            match self.create_subscription(&items, settings) {
+                Ok(new_id) => results.push((id, Ok(new_id))),
+                Err(e) => {
+                    self.lost_subscriptions.push((id, items, settings));
+                    results.push((id, Err(e)));
                 }
             }
-            Item::Varnames(list) => {
-                if let Some(top) = stack.last_mut() {
-                    top.names = list.elements().map(|n| name_text(n)).collect();
+        }
+        results
+    }
+}
+
+/// Typed access to browsed tags by name.
+///
+/// The names are those of [`Client::browse`]; the catalog is browsed on first use and
+/// kept until [`Client::refresh_tag_catalog`]. Requests carry symbol CRC 0 (no layout
+/// check), so after a program download refresh the catalog before writing.
+impl Client {
+    /// Browses the PLC again and replaces the tag catalog.
+    pub fn refresh_tag_catalog(&mut self) -> Result<&SymbolCatalog> {
+        let (variables, signature, times) = self.browse_layout()?;
+        let catalog = SymbolCatalog::from_browse(&variables).map_err(Error::Protocol)?;
+        self.block_signature = Some(signature);
+        self.type_info_times = times;
+        let unanswered = &self.type_info_unanswered;
+        self.type_info_times
+            .retain(|rid, _| !unanswered.contains(rid));
+        Ok(self.tag_catalog.insert(catalog))
+    }
+
+    /// Forgets the tag catalog; the next name lookup browses again.
+    pub fn invalidate_tag_catalog(&mut self) {
+        self.tag_catalog = None;
+        self.block_signature = None;
+        self.type_info_times.clear();
+        self.type_info_unanswered.clear();
+    }
+
+    /// Browses again when the PLC program changed since the catalog was browsed, and
+    /// returns whether it did. Named reads and writes carry symbol CRC 0, so a stale
+    /// address may name another variable after a download. This compares the
+    /// data-block list and, when that is unchanged, the type-info modification time of
+    /// every browsed data block (one small EXPLORE each); a time that no longer answers
+    /// counts as a change. Without a catalog it browses one.
+    ///
+    /// It narrows the window in which a stale address is used, it does not close it
+    /// (s7commplus `refresh_caches_if_program_changed`): a change confined to a nested
+    /// UDT may not show in the block's own time. Call [`Client::refresh_tag_catalog`]
+    /// after a known download, and this before writing after a possible one.
+    pub fn refresh_caches_if_program_changed(&mut self) -> Result<bool> {
+        if self.tag_catalog.is_none() {
+            self.refresh_tag_catalog()?;
+            return Ok(true);
+        }
+        let blocks = self.list_datablocks()?;
+        if Some(block_signature(&blocks)) != self.block_signature {
+            self.refresh_tag_catalog()?;
+            return Ok(true);
+        }
+        let times: Vec<(u32, Vec<u8>)> = self
+            .type_info_times
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for (rid, seen) in times {
+            let current = self.type_info_time(rid)?;
+            if current.as_ref() != Some(&seen) {
+                self.refresh_tag_catalog()?;
+                if current.is_none() && self.type_info_times.get(&rid) == Some(&seen) {
+                    // Unchanged, but the PLC does not answer the filtered EXPLORE for it:
+                    // check that block by its list entry only from now on, also after
+                    // later browses (s7commplus forgets this at the next refresh and
+                    // then reports a change on every check).
+                    self.type_info_times.remove(&rid);
+                    self.type_info_unanswered.insert(rid);
                 }
+                return Ok(true);
             }
-            Item::ObjectEnd => {
-                if let Some(top) = stack.pop() {
-                    if !top.vartypes.is_empty() {
-                        out.push(top);
+        }
+        Ok(false)
+    }
+
+    /// The modification time of one type-info object, if the PLC reports it.
+    fn type_info_time(&mut self, rid: u32) -> Result<Option<Vec<u8>>> {
+        let trees = match self.explore(rid, &[browse::TYPE_MODIFICATION_TIME]) {
+            Ok(trees) => trees,
+            Err(Error::ReturnValue { .. } | Error::Decode(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut stack = Vec::new();
+        for item in trees.iter().flatten() {
+            match item {
+                Item::ObjectStart { relation_id, .. } => stack.push(*relation_id),
+                Item::ObjectEnd => {
+                    stack.pop();
+                }
+                Item::Attribute(browse::TYPE_MODIFICATION_TIME, value)
+                    if stack.last() == Some(&rid) =>
+                {
+                    return Ok(Some(value.raw_bytes()));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn catalog(&mut self) -> Result<&SymbolCatalog> {
+        if self
+            .tag_catalog
+            .as_ref()
+            .map_or(true, SymbolCatalog::is_empty)
+        {
+            self.refresh_tag_catalog()?;
+        }
+        Ok(self.tag_catalog.as_ref().expect("catalog was just browsed"))
+    }
+
+    /// The browsed tag named `name`.
+    pub fn resolve_tag(&mut self, name: &str) -> Result<SymbolicTag> {
+        self.catalog()?
+            .resolve(name)
+            .cloned()
+            .ok_or_else(|| Error::Argument(format!("Unknown symbolic tag: {name:?}")))
+    }
+
+    /// Reads tags by name: one result per name, in order, its raw bytes or the PLC's
+    /// error. A batch over the request limits is split over several requests.
+    pub fn read_tags(&mut self, names: &[&str]) -> Result<Vec<std::result::Result<Vec<u8>, u64>>> {
+        let tags = names
+            .iter()
+            .map(|name| self.resolve_tag(name))
+            .collect::<Result<Vec<_>>>()?;
+        let addresses: Vec<ItemAddress> = tags.iter().map(SymbolicTag::address).collect();
+        Ok(self
+            .read_multi(&addresses)?
+            .into_iter()
+            .map(|r| r.map(|v| v.raw_bytes()))
+            .collect())
+    }
+
+    /// Reads one tag's raw bytes by name.
+    pub fn read_tag(&mut self, name: &str) -> Result<Vec<u8>> {
+        match self.read_tags(&[name])?.pop() {
+            Some(Ok(raw)) => Ok(raw),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("read returned no result".into())),
+        }
+    }
+
+    /// Writes tags by name: one result per item, `Ok` or the PLC's error. Each value is
+    /// the tag's raw big-endian bytes in the layout [`Client::read_tags`] returns
+    /// ([`SymbolicTag::encode_value`] builds them). A batch over the request limits is
+    /// split over several requests and is not atomic. Writes are never retried.
+    pub fn write_tags(
+        &mut self,
+        items: &[(&str, &[u8])],
+    ) -> Result<Vec<std::result::Result<(), u64>>> {
+        let mut writes = Vec::with_capacity(items.len());
+        for (name, raw) in items {
+            let tag = self.resolve_tag(name)?;
+            let value = tag
+                .write_value(raw)
+                .map_err(|e| Error::Argument(format!("{name:?}: {e}")))?;
+            writes.push((tag.address(), value));
+        }
+        self.write_multi(&writes)
+    }
+
+    /// Writes one tag's raw bytes by name.
+    pub fn write_tag(&mut self, name: &str, raw: &[u8]) -> Result<()> {
+        match self.write_tags(&[(name, raw)])?.pop() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(code)) => Err(Error::Item(code)),
+            None => Err(Error::Protocol("write returned no result".into())),
+        }
+    }
+
+    /// Each name's leaf tags, and whether the name is a leaf itself.
+    fn value_plans(&mut self, names: &[&str]) -> Result<Vec<(String, bool, Vec<SymbolicTag>)>> {
+        let catalog = self.catalog()?;
+        names
+            .iter()
+            .map(|name| {
+                if let Some(tag) = catalog.resolve(name) {
+                    return Ok((name.to_string(), true, vec![tag.clone()]));
+                }
+                let members: Vec<SymbolicTag> =
+                    catalog.members(name).into_iter().cloned().collect();
+                if members.is_empty() {
+                    return Err(Error::Argument(format!(
+                        "Unknown symbolic tag, struct or array: {name:?}"
+                    )));
+                }
+                Ok((name.to_string(), false, members))
+            })
+            .collect()
+    }
+
+    /// Reads a tag, struct or array by name as a [`TagValue`]: a leaf's decoded value, or
+    /// a [`TagValue::Struct`] or [`TagValue::Array`] built from all its leaves, read as
+    /// one batch. A DTL gives a [`TagValue::DateTime`].
+    pub fn read_value(&mut self, name: &str) -> Result<TagValue> {
+        Ok(self.read_values(&[name])?.remove(0))
+    }
+
+    /// Reads several tags, structs or arrays as one batch of leaves; see
+    /// [`Client::read_value`]. A leaf the PLC refuses fails the call ([`Error::Item`]).
+    pub fn read_values(&mut self, names: &[&str]) -> Result<Vec<TagValue>> {
+        let plans = self.value_plans(names)?;
+        let addresses: Vec<ItemAddress> = plans
+            .iter()
+            .flat_map(|(_, _, tags)| tags.iter().map(SymbolicTag::address))
+            .collect();
+        let mut results = self.read_multi(&addresses)?.into_iter();
+        let mut out = Vec::with_capacity(plans.len());
+        for (name, leaf, tags) in plans {
+            let mut leaves = Vec::with_capacity(tags.len());
+            for tag in tags {
+                match results.next() {
+                    Some(Ok(value)) => {
+                        let decoded = tag.decode_value(&value.raw_bytes());
+                        leaves.push((tag.name, decoded));
                     }
+                    Some(Err(code)) => return Err(Error::Item(code)),
+                    None => return Err(Error::Protocol("read returned too few results".into())),
                 }
             }
-            _ => {}
+            out.push(if leaf {
+                leaves.remove(0).1
+            } else {
+                values::assemble(&name, leaves).map_err(|e| Error::Protocol(e.to_string()))?
+            });
+        }
+        Ok(out)
+    }
+
+    /// Writes a [`TagValue`] to a tag, struct or array by name. Takes what
+    /// [`Client::read_value`] returns; a struct may give only some members, an array
+    /// must give every element. Every leaf is encoded before anything is sent; the
+    /// leaves then go as one batch, which is not atomic when split. Never retried.
+    pub fn write_value(&mut self, name: &str, value: &TagValue) -> Result<()> {
+        self.write_values(&[(name, value.clone())])
+    }
+
+    /// Writes several tags, structs or arrays as one batch of leaves; see
+    /// [`Client::write_value`]. A leaf the PLC refuses fails the call with its error
+    /// ([`Error::Item`]); the other leaves may have been written.
+    pub fn write_values(&mut self, items: &[(&str, TagValue)]) -> Result<()> {
+        let names: Vec<&str> = items.iter().map(|(n, _)| *n).collect();
+        let plans = self.value_plans(&names)?;
+        let mut writes: Vec<(String, ItemAddress, Value)> = Vec::new();
+        for ((name, leaf, tags), (_, value)) in plans.into_iter().zip(items) {
+            let leaf_values = if leaf {
+                vec![(name.clone(), value.clone())]
+            } else {
+                let leaf_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
+                values::split(&name, value, &leaf_names)
+                    .map_err(|e| Error::Argument(e.to_string()))?
+            };
+            if leaf_values.is_empty() {
+                return Err(Error::Argument(format!("Nothing to write for {name:?}")));
+            }
+            for (leaf_name, leaf_value) in leaf_values {
+                if writes.iter().any(|(n, _, _)| *n == leaf_name) {
+                    return Err(Error::Argument(format!("{leaf_name:?} is written twice")));
+                }
+                let tag = tags
+                    .iter()
+                    .find(|t| t.name == leaf_name)
+                    .expect("split returns only the given leaf names");
+                let raw = tag
+                    .encode_value(&leaf_value)
+                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
+                let pvalue = tag
+                    .write_value(&raw)
+                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
+                writes.push((leaf_name, tag.address(), pvalue));
+            }
+        }
+        let batch: Vec<(ItemAddress, Value)> = writes
+            .iter()
+            .map(|(_, a, v)| (a.clone(), v.clone()))
+            .collect();
+        let results = self.write_multi(&batch)?;
+        // The first refused leaf's error, as s7commplus raises from it.
+        match results.into_iter().find_map(|r| r.err()) {
+            Some(code) => Err(Error::Item(code)),
+            None => Ok(()),
         }
     }
 }
@@ -1999,4 +2510,17 @@ impl Client {
 /// Parses a notification message (from its opcode) as a data-change notification.
 pub fn parse_notification(message: &[u8]) -> Result<crate::notification::Notification> {
     Ok(crate::notification::decode(&mut Cursor::new(message))?)
+}
+
+#[cfg(test)]
+mod names_s7_1500_tests {
+    #[test]
+    fn order_numbers() {
+        assert!(super::names_s7_1500(
+            b"\x00\x15\x1b1;6ES7 512-1SK01-0AB0 ;V1.8"
+        ));
+        assert!(super::names_s7_1500(b"1;6AG1 511-1AK02-2AB0 ;V2.9"));
+        assert!(!super::names_s7_1500(b"1;6ES7 215-1AG40-0XB0 ;V4.2"));
+        assert!(!super::names_s7_1500(b"1;6ES7 51"));
+    }
 }

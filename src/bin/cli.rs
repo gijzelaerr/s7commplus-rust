@@ -18,10 +18,30 @@
 //!   read-lids AREA LID...         `0xDATATYPE HEX` of the value
 //!   browse                        `NUMBER NAME` per data block
 //!   renew                         renew the V1 SessionKey now, then print `renewed`
+//!   tags                          one tab-separated line per browsed tag: name, access
+//!                                 sequence, datatype, offsets, symbol CRC, array
+//!                                 dimensions (`LOWER:COUNT,...` or `-`), string length
+//!   read-tag NAME                 the tag's raw bytes as hex
+//!   write-tag NAME HEX
+//!   get NAME...                   `NAME=VALUE` per tag, struct or array
+//!   set NAME VALUE                writes a tag from its text form (bool, number,
+//!                                 text, YYYY-MM-DD, or a time in its own unit)
+//!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
+//!                                 dictionaries need the zlib-dicts feature)
+//!   block-props DB|FB|FC|OB NAME|NUMBER
+//!   comments [NAME...]          TIA comments; each NAME through Comments::find
+//!                                 one `field value` line per block property
+//!   objects                       `RID CLASS NUMBER LANGUAGE NAME` per program object
 //!   types                         relation id and member names of each type object
 //!   subscribe COUNT SEQUENCE...   waits for COUNT data notifications of the access
 //!                                 sequences (`8A0E0001.2`), one line each:
 //!                                 `SEQ REF=HEX...` (`REF=error STATUS` for an error)
+//!   resubscribe COUNT SEQUENCE... one notification, then reconnects, restores the
+//!                                 subscription and waits for COUNT more
+//!   program-change                browses, prints `ready N`, waits for a line on stdin,
+//!                                 then prints `changed RESULT... N`: program-change
+//!                                 checks up to the first `false` (at most 10) and
+//!                                 the new tag count
 //!   alarms                        the active alarms: `ID STATE NAME`
 //!   cpu-state                     RUN, STOP or UNKNOWN
 //!   stop | run                    puts the CPU in STOP or RUN and waits for it
@@ -34,6 +54,7 @@ use s7commplus::device::OperatingStateRequest;
 use s7commplus::message::ids;
 use s7commplus::subscription::{SubscriptionItem, SubscriptionSettings};
 use s7commplus::tree::Value;
+use s7commplus::values::{self, TagValue};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -58,6 +79,33 @@ fn number<T: TryFrom<u64>>(text: &str) -> Result<T, String> {
     }
     .map_err(|e| format!("{text:?}: {e}"))?;
     T::try_from(value).map_err(|_| format!("{text:?} out of range"))
+}
+
+/// A command-line value for a tag of this software datatype.
+fn tag_value(softdatatype: u8, text: &str) -> Result<TagValue, String> {
+    use s7commplus::browse::softdatatype as sdt;
+    let bad = |e: &dyn std::fmt::Display| format!("{text:?}: {e}");
+    Ok(match softdatatype {
+        sdt::BOOL | sdt::BBOOL => TagValue::Bool(match text {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(format!("{text:?} is not a bool")),
+        }),
+        sdt::REAL | sdt::LREAL => TagValue::Float(text.parse().map_err(|e| bad(&e))?),
+        sdt::CHAR | sdt::WCHAR | sdt::STRING | sdt::WSTRING => TagValue::String(text.to_string()),
+        sdt::DATE => {
+            let parts: Vec<&str> = text.split('-').collect();
+            let [year, month, day] = parts[..] else {
+                return Err(format!("{text:?} is not YYYY-MM-DD"));
+            };
+            TagValue::Date(values::Date {
+                year: year.parse().map_err(|e| bad(&e))?,
+                month: month.parse().map_err(|e| bad(&e))?,
+                day: day.parse().map_err(|e| bad(&e))?,
+            })
+        }
+        _ => TagValue::Int(text.parse().map_err(|e| bad(&e))?),
+    })
 }
 
 fn area(text: &str) -> Result<u32, String> {
@@ -273,6 +321,179 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             }
             client.delete_subscription(id).map_err(e)?;
         }
+        ("resubscribe", [count, sequences @ ..]) if !sequences.is_empty() => {
+            let count: usize = number(count)?;
+            let items = sequences
+                .iter()
+                .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let settings = SubscriptionSettings {
+                cycle_ms: 50,
+                ..SubscriptionSettings::default()
+            };
+            let old = client.create_subscription(&items, settings).map_err(e)?;
+            let wait = Duration::from_secs(10);
+            let first = client
+                .receive_subscription_notification(Some(old), wait)
+                .map_err(e)?;
+            println!("before {}", first.sequence_number);
+            client.reconnect().map_err(e)?;
+            let restored = client.resubscribe();
+            let new = match restored.as_slice() {
+                [(id, Ok(new))] if *id == old => *new,
+                other => return Err(format!("resubscribe: {other:?}")),
+            };
+            println!("restored generation {}", client.connection_generation());
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            for _ in 0..count {
+                let n = client
+                    .receive_subscription_notification(Some(new), wait)
+                    .map_err(e)?;
+                let mut fields = vec![n.sequence_number.to_string()];
+                fields.extend(n.values.iter().map(|(r, v)| format!("{r}={}", hex(v))));
+                println!("{}", fields.join(" "));
+                let _ = std::io::stdout().flush();
+            }
+            client.delete_subscription(new).map_err(e)?;
+        }
+        ("program-change", []) => {
+            use std::io::{BufRead, Write};
+            let tags = client.refresh_tag_catalog().map_err(e)?.len();
+            println!("ready {tags}");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            let mut checks = Vec::new();
+            while checks.len() < 10 {
+                let changed = client.refresh_caches_if_program_changed().map_err(e)?;
+                checks.push(changed.to_string());
+                if !changed {
+                    break;
+                }
+            }
+            let tags = client.refresh_tag_catalog().map_err(e)?.len();
+            println!("changed {} {tags}", checks.join(" "));
+        }
+        ("explore-xml", [rid, attributes @ ..]) => {
+            let attributes = attributes
+                .iter()
+                .map(|a| number(a))
+                .collect::<Result<Vec<u32>, _>>()?;
+            match client.explore_xml(number(rid)?, &attributes).map_err(e)? {
+                Some(text) => println!("{text}"),
+                None => return Err("no zlib stream in the reply".into()),
+            }
+        }
+        ("comments", names) => {
+            let comments = client.get_comments(1_000_000, 64).map_err(e)?;
+            println!("languages {}", comments.languages_present.join(","));
+            for (name, _) in comments.iter() {
+                println!("{name}\t{}", comments.get(name).unwrap_or_default());
+            }
+            for name in names {
+                let languages = comments.languages(name);
+                let languages: Vec<String> =
+                    languages.iter().map(|(l, t)| format!("{l}={t}")).collect();
+                println!(
+                    "find {name}\t{}\t{}",
+                    comments.find(name, None).unwrap_or_else(|| "-".into()),
+                    if languages.is_empty() {
+                        "-".into()
+                    } else {
+                        languages.join(";")
+                    }
+                );
+            }
+        }
+        ("block-props", [kind, block]) => {
+            use s7commplus::block_properties::DataBlockKind;
+            use s7commplus::client::BlockRef;
+            use s7commplus::program::BlockType;
+            let block_type = match kind.as_str() {
+                "DB" => BlockType::Db,
+                "FB" => BlockType::Fb,
+                "FC" => BlockType::Fc,
+                "OB" => BlockType::Ob,
+                other => return Err(format!("block type {other:?} is not DB, FB, FC or OB")),
+            };
+            let block = match block.parse::<u16>() {
+                Ok(n) => BlockRef::Number(n),
+                Err(_) => BlockRef::Name(block),
+            };
+            let p = client.block_properties(block, block_type).map_err(e)?;
+            let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+            let num = |v: Option<u64>| opt(v.map(|n| n.to_string()));
+            let texts = |t: &[(String, String)]| {
+                if t.is_empty() {
+                    "-".to_string()
+                } else {
+                    t.iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                }
+            };
+            let fields = [
+                ("name", opt(p.name.clone())),
+                ("number", num(p.number)),
+                ("language", num(p.language)),
+                ("load_memory", num(p.load_memory)),
+                ("work_memory", num(p.work_memory)),
+                ("block_modified_ns", num(p.block_modified_ns)),
+                ("interface_modified_ns", num(p.interface_modified_ns)),
+                ("data_modified_ns", num(p.data_modified_ns)),
+                ("last_loaded_ns", num(p.last_loaded_ns)),
+                ("title", texts(&p.title)),
+                ("comment", texts(&p.comment)),
+                ("author", opt(p.author.clone())),
+                ("family", opt(p.family.clone())),
+                ("user_defined_id", opt(p.user_defined_id.clone())),
+                ("version", opt(p.version.clone())),
+                (
+                    "block_type",
+                    opt(p.block_type.map(|t| t.name().to_string())),
+                ),
+                (
+                    "db_kind",
+                    opt(p.db_kind.map(|k| {
+                        match k {
+                            DataBlockKind::Global => "global",
+                            DataBlockKind::Instance => "instance",
+                            DataBlockKind::Udt => "udt",
+                            DataBlockKind::Unknown => "unknown",
+                        }
+                        .to_string()
+                    })),
+                ),
+                ("db_type_name", opt(p.db_type_name.clone())),
+                ("db_type_number", num(p.db_type_number)),
+                ("datablock_type", opt(p.datablock_type.clone())),
+                (
+                    "type_info_rid",
+                    opt(p.type_info_rid.map(|r| format!("{r:#010x}"))),
+                ),
+            ];
+            for (field, value) in fields {
+                println!("{field} {value}");
+            }
+        }
+        ("objects", []) => {
+            for o in client.program_objects().map_err(e)? {
+                println!(
+                    "{:#010x} {} {} {} {}",
+                    o.rid,
+                    o.class_id,
+                    o.number()
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    o.language.as_deref().unwrap_or("-"),
+                    o.name
+                );
+            }
+        }
         ("cpu-state", []) => {
             let state = client.get_cpu_state().map_err(e)?;
             println!("{}", format!("{state:?}").to_uppercase());
@@ -299,6 +520,19 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             };
             client.set_plc_time_ns(ns).map_err(e)?;
         }
+        ("read-tag", [name]) => println!("{}", hex(&client.read_tag(name).map_err(e)?)),
+        ("write-tag", [name, data]) => client.write_tag(name, &parse_hex(data)?).map_err(e)?,
+        ("get", names) if !names.is_empty() => {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            for (name, value) in names.iter().zip(client.read_values(&names).map_err(e)?) {
+                println!("{name}={value}");
+            }
+        }
+        ("set", [name, text]) => {
+            let tag = client.resolve_tag(name).map_err(e)?;
+            let value = tag_value(tag.softdatatype, text)?;
+            client.write_value(name, &value).map_err(e)?;
+        }
         ("identify", []) => {
             let id = client.read_identification().map_err(e)?;
             let fields = [
@@ -317,6 +551,34 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             ];
             for (name, value) in fields {
                 println!("{name} {}", value.as_deref().unwrap_or("-"));
+            }
+        }
+        ("tags", []) => {
+            for tag in client.browse().map_err(e)? {
+                let dims: Vec<String> = tag
+                    .array_dimensions
+                    .iter()
+                    .map(|(lower, count)| format!("{lower}:{count}"))
+                    .collect();
+                let kind = s7commplus::browse::softdatatype_name(tag.softdatatype)
+                    .map_or_else(|| tag.softdatatype.to_string(), str::to_string);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    tag.name,
+                    tag.access_sequence,
+                    kind,
+                    tag.opt_address,
+                    tag.opt_bitoffset,
+                    tag.nonopt_address,
+                    tag.nonopt_bitoffset,
+                    tag.symbol_crc,
+                    if dims.is_empty() {
+                        "-".to_string()
+                    } else {
+                        dims.join(",")
+                    },
+                    tag.string_length
+                );
             }
         }
         ("alarms", []) => {

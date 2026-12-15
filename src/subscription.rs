@@ -324,6 +324,7 @@ pub struct SubscriptionDiagnostics {
 #[derive(Debug, Clone)]
 struct State {
     items: Vec<SubscriptionItem>,
+    settings: SubscriptionSettings,
     change_counter: u8,
     credit_limit: i16,
     credit_step: u8,
@@ -358,6 +359,7 @@ impl Registry {
     ) {
         let mut state = State {
             items,
+            settings,
             change_counter,
             credit_limit: settings.credit_limit,
             credit_step: settings.credit_step,
@@ -454,6 +456,15 @@ impl Registry {
             dropped: s.dropped,
             missed_sequence_updates: s.missed,
         })
+    }
+
+    /// Every live subscription's id, items and settings, to create again on a new
+    /// session.
+    pub fn specs(&self) -> Vec<(u32, Vec<SubscriptionItem>, SubscriptionSettings)> {
+        self.states
+            .iter()
+            .map(|(id, s)| (*id, s.items.clone(), s.settings))
+            .collect()
     }
 
     pub fn clear(&mut self) {

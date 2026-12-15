@@ -56,7 +56,7 @@ that is safe to change.
 
 - [s7commplus](https://github.com/gijzelaerr/s7commplus-python), the Python reference
   implementation, which this client is checked against.
-- [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus), a Lean model whose
+- [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean), a Lean model whose
   conformance corpus the codecs pass.
 - Clients in [C/C++](https://github.com/gijzelaerr/s7commplus-c),
   [Go](https://github.com/gijzelaerr/s7commplus-go) and

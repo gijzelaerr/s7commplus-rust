@@ -1,4 +1,4 @@
-//! Decoder oracle for the lean-s7commplus conformance corpus: `KIND HEX` lines in,
+//! Decoder oracle for the s7commplus-lean conformance corpus: `KIND HEX` lines in,
 //! `ok RESULT CONSUMED` or `err` out, as `DecodeMain.lean` answers.
 
 use s7commplus::alarm::{self, attr};

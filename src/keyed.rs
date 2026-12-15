@@ -2,7 +2,7 @@
 //! in the session setup, V3 frames sealed with HMAC-SHA256 under the session key, the
 //! session activation, the V1 password legitimation and where replies carry their
 //! IntegrityId. Follows s7commplus (`_handshake.py`, `_session_core.py`,
-//! `_fragment_hmac.py`, `connection.py`) and lean-s7commplus (`SessionKey.lean`,
+//! `_fragment_hmac.py`, `connection.py`) and s7commplus-lean (`SessionKey.lean`,
 //! `Integrity.lean`, `KeyedSession.lean`); the hardware evidence behind each rule is
 //! cited there.
 

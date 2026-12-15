@@ -1,6 +1,6 @@
 //! Typed scalar values (PValues): a flags byte, a datatype byte and the value.
 //!
-//! Follows lean-s7commplus `PValue.lean`: fixed-width types are big-endian, UDINT, AID,
+//! Follows s7commplus-lean `PValue.lean`: fixed-width types are big-endian, UDINT, AID,
 //! ULINT, DINT, LINT and TIMESPAN are VLQs, a BLOB is a root id, (for a root id of 2 or
 //! more an eight-byte header and VLQ flags `0x02`, `0x03` or `0x83`), a length and the
 //! bytes, and a WSTRING is a length and the UTF-8 bytes.

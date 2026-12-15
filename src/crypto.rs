@@ -1,4 +1,4 @@
-//! The legitimation responses over TLS, following lean-s7commplus `TlsLegitimation.lean`
+//! The legitimation responses over TLS, following s7commplus-lean `TlsLegitimation.lean`
 //! (s7commplus `legitimation.py`).
 
 use crate::pvalue::datatype;

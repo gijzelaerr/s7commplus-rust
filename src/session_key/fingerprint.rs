@@ -1,6 +1,6 @@
 //! The 8-byte challenge fingerprint: a 13-round substitution-permutation network on
 //! AES's inverse S-box with fixed keys (s7commplus `real_plc/fingerprint.py`, a recovery
-//! of HarpoS7's `HarpoFingerprint`, MIT). Constants as lean-s7commplus `KeyDerivation.lean`.
+//! of HarpoS7's `HarpoFingerprint`, MIT). Constants as s7commplus-lean `KeyDerivation.lean`.
 
 const INV_SBOX: [u8; 256] = [
     0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,

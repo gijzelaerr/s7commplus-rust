@@ -1,6 +1,6 @@
 //! Variable-length quantities of S7CommPlus.
 //!
-//! The rules follow lean-s7commplus (`LeanS7CommPlus/Vlq.lean`, `VlqSigned.lean`): seven-bit
+//! The rules follow s7commplus-lean (`LeanS7CommPlus/Vlq.lean`, `VlqSigned.lean`): seven-bit
 //! groups, most significant first, the high bit marking a continuation. 32-bit values take
 //! at most five groups. 64-bit values take at most eight groups and then, when all eight
 //! continue, a ninth byte carrying eight bits. Signed values are the two's-complement

@@ -1,4 +1,4 @@
-//! Subscription notifications (opcode `0x33`), following lean-s7commplus
+//! Subscription notifications (opcode `0x33`), following s7commplus-lean
 //! `Notification.lean` (s7commplus `subscription.parse_subscription_notification`).
 
 use crate::DecodeError;

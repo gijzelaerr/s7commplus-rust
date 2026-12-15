@@ -1,4 +1,4 @@
-//! Legitimation codecs, following lean-s7commplus `Legitimation.lean` and
+//! Legitimation codecs, following s7commplus-lean `Legitimation.lean` and
 //! `TlsLegitimation.lean`: the challenge and protection-level replies of
 //! GetVarSubstreamed, and the legitimation exchange a firmware expects.
 

@@ -17,5 +17,5 @@ The first release.
 - CPU state and STOP/RUN, the PLC clock, I&M identification, device info, block properties, program
   objects and TIA comments.
 - `reconnect`, `resubscribe` and auto-reconnect for reads.
-- A `no_std` + `alloc` codec core that passes the lean-s7commplus conformance corpus.
+- A `no_std` + `alloc` codec core that passes the s7commplus-lean conformance corpus.
 - `s7commplus-cli`.

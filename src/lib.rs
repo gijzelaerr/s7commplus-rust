@@ -99,7 +99,7 @@
 //! # How it is tested
 //!
 //! - **Codecs:** checked against the language-neutral conformance corpus generated
-//!   from the Lean model in [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus).
+//!   from the Lean model in [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean).
 //! - **Client:** tested against the emulator of the Python
 //!   [s7commplus](https://github.com/gijzelaerr/s7commplus-python) package. Its
 //!   requests are compared byte for byte with what that package sends.

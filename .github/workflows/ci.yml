@@ -59,7 +59,7 @@ jobs:
           python-version: "3.13"
       - name: Fetch the conformance corpus at CORPUS_PIN
         run: |
-          git clone --quiet https://github.com/gijzelaerr/lean-s7commplus .corpus
+          git clone --quiet https://github.com/gijzelaerr/s7commplus-lean .corpus
           git -C .corpus checkout --quiet "$(cat CORPUS_PIN)"
       - name: The decoder oracle passes the conformance corpus
         run: python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" target/release/s7commplus-decode-oracle${{ runner.os == 'Windows' && '.exe' || '' }}

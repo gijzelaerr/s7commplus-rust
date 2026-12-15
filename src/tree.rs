@@ -1,4 +1,4 @@
-//! Attribute values and the object tree, following lean-s7commplus `Tree.lean`.
+//! Attribute values and the object tree, following s7commplus-lean `Tree.lean`.
 //!
 //! A value is a scalar PValue, a fixed-size array (flags `0x10` or `0x90`), an array of
 //! BLOBs, or a sparse array (flags `0x40`) of BLOBs or WSTRINGs. A struct is flags `0x00`,

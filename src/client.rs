@@ -6,6 +6,7 @@
 //! lean-s7commplus (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
 use crate::cursor::Cursor;
+use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
@@ -20,7 +21,7 @@ use crate::transport::{IsoConnection, REMOTE_TSAP};
 use crate::tree::{Item, Value};
 use crate::typeinfo::VartypeElement;
 use std::collections::{BTreeSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tls")]
 use crate::tls::{TlsChannel, TlsOptions};
@@ -1559,6 +1560,128 @@ fn collect_type_objects(items: &[Item], out: &mut Vec<TypeObject>) {
             }
             _ => {}
         }
+    }
+}
+
+/// Operating state, clock and identification.
+impl Client {
+    /// The CPU's operating state.
+    pub fn get_cpu_state(&mut self) -> Result<CpuState> {
+        let reply = self.request(function::EXPLORE, &device::cpu_state_payload(), 5)?;
+        Ok(device::cpu_state_from_explore(&reply)?)
+    }
+
+    /// Sends an operating-state request and returns the PLC's return value without
+    /// checking it or waiting for the state. Only STOP and RUN are confirmed on PLCs.
+    ///
+    /// This stops or starts the PLC program: use it only where that is safe.
+    pub fn request_operating_state(&mut self, state: OperatingStateRequest) -> Result<u64> {
+        let reply = self.request(
+            function::SET_VARIABLE,
+            &device::operating_state_payload(state),
+            4,
+        )?;
+        Ok(message::return_value(&reply)?)
+    }
+
+    /// Puts the CPU in STOP or RUN and, with a `timeout`, waits until it reports that
+    /// state. A PLC that reported no state before the request is not waited for.
+    ///
+    /// This stops or starts the PLC program: use it only where that is safe.
+    pub fn set_plc_operating_state(
+        &mut self,
+        state: OperatingStateRequest,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        let target = match state {
+            OperatingStateRequest::Stop => CpuState::Stop,
+            OperatingStateRequest::Run => CpuState::Run,
+            _ => {
+                return Err(Error::Argument(format!(
+                    "{state:?} has not been validated on a PLC; only Stop and Run are"
+                )))
+            }
+        };
+        let reports_state = timeout.is_some() && self.get_cpu_state()? != CpuState::Unknown;
+        let value = self.request_operating_state(state)?;
+        if value != 0 {
+            return Err(Error::ReturnValue {
+                what: "operating-state request",
+                value,
+            });
+        }
+        let Some(timeout) = timeout else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let reached = self.get_cpu_state()?;
+            if reached == target || (reached == CpuState::Unknown && !reports_state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// The PLC clock in nanoseconds since 1970 UTC.
+    pub fn get_plc_time_ns(&mut self) -> Result<u64> {
+        let reply = self.request(
+            function::GET_VAR_SUBSTREAMED,
+            &device::clock_read_payload(),
+            4,
+        )?;
+        match device::clock_from_reply(&reply) {
+            Err(crate::DecodeError::Remote(value)) => Err(Error::ReturnValue {
+                what: "read of the PLC time",
+                value,
+            }),
+            other => Ok(other?),
+        }
+    }
+
+    /// The PLC clock (UTC).
+    pub fn get_plc_time(&mut self) -> Result<SystemTime> {
+        Ok(UNIX_EPOCH + Duration::from_nanos(self.get_plc_time_ns()?))
+    }
+
+    /// Sets the PLC clock, in nanoseconds since 1970 UTC.
+    pub fn set_plc_time_ns(&mut self, nanoseconds: u64) -> Result<()> {
+        let reply = self.request(
+            function::SET_VARIABLE,
+            &device::clock_write_payload(nanoseconds),
+            4,
+        )?;
+        match message::return_value(&reply)? {
+            0 => Ok(()),
+            value => Err(Error::ReturnValue {
+                what: "write of the PLC time",
+                value,
+            }),
+        }
+    }
+
+    /// Sets the PLC clock.
+    pub fn set_plc_time(&mut self, time: SystemTime) -> Result<()> {
+        let since = time
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Argument("the PLC time must be from 1970 on".into()))?;
+        let ns = u64::try_from(since.as_nanos())
+            .map_err(|_| Error::Argument("the PLC time is too far ahead".into()))?;
+        self.set_plc_time_ns(ns)
+    }
+
+    /// The CPU's I&M records and module name; a read the PLC refuses leaves its
+    /// fields `None`.
+    pub fn read_identification(&mut self) -> Result<PlcIdentification> {
+        let mut identification = PlcIdentification::default();
+        for (key, payload) in device::identification_reads() {
+            let reply = self.request(function::GET_VAR_SUBSTREAMED, &payload, 4)?;
+            device::add_identification_reply(&mut identification, key, &reply)?;
+        }
+        Ok(identification)
     }
 }
 

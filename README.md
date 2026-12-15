@@ -13,18 +13,19 @@ default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, fea
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
 data blocks and reads type information. Data subscriptions route notifications to
 bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
-notifications (with texts and associated values) and `read_alarms` follow
+notifications (with texts and associated values), `read_alarms`, the CPU operating
+state (read, STOP, RUN), the PLC clock and the I&M identification follow
 s7commplus. Without TLS it runs the V1 SessionKey handshake that S7-1200 and S7-1500
 controllers of key families 01 and 00 ask for: the SecurityKey blob in the session
 setup, V3 frames sealed with HMAC-SHA256 under the session key (with the fragment
 chains real firmware uses), the S7-1500 session activation and the V1 password
 legitimation; its cryptography matches s7commplus's known answers and its requests
-s7commplus's bytes. It is tested against the s7commplus emulator only, not yet on a
-real PLC; the emulator serves data subscriptions but not alarms, whose requests are
-pinned byte for byte to what s7commplus sends. A PLC that names only its key family gets the family's bundled
+s7commplus's bytes. A PLC that names only its key family gets the family's bundled
 public keys in turn, one session each, until it accepts one. It renews the session key
-every 25 minutes, before the next request (`session_key_renewal`). Missing: family 03
-(PLCSIM), the async client.
+every 25 minutes, before the next request (`session_key_renewal`). It is tested against
+the s7commplus emulator only, not yet on a real PLC; the emulator serves data
+subscriptions but not alarms, whose requests are pinned byte for byte to what
+s7commplus sends. Missing: family 03 (PLCSIM), the async client.
 The TLS stack is rustls: it offers only TLS 1.3/1.2 AEAD suites with X25519 and always
 sends Extended Master Secret, which no real PLC has been checked against yet.
 
@@ -42,7 +43,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

@@ -13,6 +13,7 @@ pub mod client;
 #[cfg(feature = "std")]
 pub mod crypto;
 pub mod cursor;
+pub mod device;
 #[cfg(feature = "std")]
 pub mod error;
 #[cfg(feature = "std")]

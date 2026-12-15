@@ -8,8 +8,13 @@
 extern crate alloc;
 
 pub mod alarm;
+pub mod blob;
+pub mod block_properties;
+pub mod browse;
+pub mod catalog;
 #[cfg(feature = "std")]
 pub mod client;
+pub mod comments;
 #[cfg(feature = "std")]
 pub mod crypto;
 pub mod cursor;
@@ -19,6 +24,7 @@ pub mod error;
 pub mod legitimation;
 pub mod message;
 pub mod notification;
+pub mod program;
 pub mod pvalue;
 pub mod subscription;
 #[cfg(feature = "tls")]
@@ -27,6 +33,7 @@ pub mod tls;
 pub mod transport;
 pub mod tree;
 pub mod typeinfo;
+pub mod values;
 pub mod vlq;
 
 #[cfg(feature = "std")]

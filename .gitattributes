@@ -1,0 +1,3 @@
+# The zlib preset dictionaries are byte-exact protocol data: a CRLF checkout on
+# Windows changes them and every preset stream then inflates to garbage.
+zlib_dicts/** -text

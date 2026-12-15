@@ -11,7 +11,21 @@ subscription and alarm notifications. The blocking client (feature `std`, on by
 default) connects over plain S7CommPlus V1 and over TLS (V2/V3 with TLS 1.3, feature
 `tls`), legitimates with a password (legacy SHA-1 and the new AES/OMS exchange), and
 reads and writes DBs, memory areas and symbolic LID paths in planned chunks, lists the
-data blocks and reads type information. Data subscriptions route notifications to
+data blocks, reads type information and browses the symbolic tags (`browse()`, the flat
+tag list s7commplus builds from the type-info container), and reads and writes those
+tags by name as typed values (`read_value`/`write_value`, with structs, arrays and DTLs
+assembled from their leaves, and the raw `read_tag`/`write_tag`), refreshing that
+catalog when the program changed (`refresh_caches_if_program_changed`). `reconnect`
+opens a new session with the same options and `resubscribe` restores the data
+subscriptions lost with the old one. `program_objects` lists the program tree and
+`explore_xml` decompresses the XML metadata of an EXPLORE; `block_properties` reads
+what TIA Portal shows for a block (sizes, times, title, comment, IdentES header and
+data-block kind), and `get_comments` the comments typed in TIA Portal, resolved onto
+the names `browse` returns (with the UDT, FB and instance-DB inheritance s7commplus
+applies). The zlib preset dictionaries
+most of it needs are LGPL-3.0 data from S7CommPlusDriver, embedded only with the
+`zlib-dicts` feature (see `zlib_dicts/NOTICE-S7CommPlusDriver`), so the default build
+is MIT only. Data subscriptions route notifications to
 bounded per-subscription queues and replenish credits; alarm subscriptions, alarm
 notifications (with texts and associated values), `read_alarms`, the CPU operating
 state (read, STOP, RUN), the PLC clock and the I&M identification follow
@@ -36,7 +50,7 @@ client.db_write(1, 0, &[1, 2, 3, 4])?;
 # Ok::<(), s7commplus::Error>(())
 ```
 
-`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|types|subscribe|alarms|cpu-state|stop|run|time|set-time|identify`
+`s7commplus-cli HOST PORT info|read|write|read-multi|write-multi|read-area|write-area|read-lids|browse|tags|read-tag|write-tag|get|set|program-change|objects|explore-xml|block-props|comments|types|subscribe|resubscribe|alarms|cpu-state|stop|run|time|set-time|identify`
 is a small command-line client over the same API (`--tls`, `--tls-ca`, `--tls-pin`,
 `--password`).
 

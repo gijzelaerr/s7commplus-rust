@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import comment_documents
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -54,6 +55,7 @@ def cli(
         [str(CLI), *flags, "127.0.0.1", str(port), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=60,
         check=False,
     )
@@ -374,6 +376,344 @@ def subscription_checks(
         )
 
 
+def comment_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """`comments` resolves what the Python client's get_comments() resolves."""
+    docs = comment_documents
+    with emulator(tls) as server:
+        for number in (2, 3):
+            server.register_raw_db(number, bytearray(16))
+        for rid, class_id, name in docs.PROGRAM_OBJECTS:
+            server.register_program_object(rid, class_id, name)
+        for rid, documents in docs.DOCUMENTS.items():
+            for dictionary, xml in documents:
+                server.add_explore_document(
+                    rid, docs.ATTRIBUTE[dictionary], dictionary, xml
+                )
+        lookups = [
+            "DB1.level",
+            "DB1.motor.speed",
+            "DB3.speed",
+            "DB1.limits[2]",
+            "IArea.Drive.speed",
+            "DB1.nothing",
+        ]
+        rust = cli(server.port, "comments", *lookups, flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            comments = client.get_comments()
+        finally:
+            client.disconnect()
+        expected = [f"languages {','.join(comments.languages_present)}"]
+        expected += [f"{name}\t{comments[name]}" for name in comments]
+        for name in lookups:
+            languages = (
+                ";".join(
+                    f"{lang}={text}" for lang, text in comments.languages(name).items()
+                )
+                or "-"
+            )
+            expected.append(f"find {name}\t{comments.find(name) or '-'}\t{languages}")
+        expect(
+            rust.returncode == 0
+            and rust.stdout.splitlines() == expected
+            and len(comments) == 11,
+            f"{label}: comments match Python get_comments(): {rust.stdout!r} {expected} {rust.stderr!r}",
+        )
+
+
+def browse_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """`tags` lists what the Python client's browse() lists, field for field."""
+    with emulator(tls) as server:
+        server.register_db(
+            3,
+            {
+                "speed": ("Real", 0),
+                "count": ("Int", 4),
+                "running": ("Bool", 6, 3),
+                "total": ("DInt", 8),
+                "flags": ("Word", 12),
+                "energy": ("LReal", 16),
+            },
+        )
+        rust = cli(server.port, "tags", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            tags = client.browse()
+        finally:
+            client.disconnect()
+        expected = [
+            "\t".join(
+                str(v)
+                for v in (
+                    t["name"],
+                    t["access_sequence"],
+                    t["data_type"],
+                    t["opt_address"],
+                    t["opt_bitoffset"],
+                    t["nonopt_address"],
+                    t["nonopt_bitoffset"],
+                    t["symbol_crc"],
+                    ",".join(f"{lo}:{n}" for lo, n in t["array_dimensions"]) or "-",
+                    t["string_length"],
+                )
+            )
+            for t in tags
+        ]
+        comments = '<CommentDictionary><Comment Path="1"><DictEntry Language="en-US">Speed ä</DictEntry></Comment></CommentDictionary>'
+        server.add_explore_document(0x8A0E0003, 2546, 0x3C55436A, comments)
+        xml = cli(server.port, "explore-xml", "3", "2546", flags=flags)
+        expect(
+            xml.returncode == 0 and xml.stdout.rstrip("\n") == comments,
+            f"{label}: explore-xml decompresses a LineComm document: {xml.stdout!r} {xml.stderr!r}",
+        )
+        db3 = server.get_db(3)
+        assert db3 is not None
+        db3.titles = {1033: "Drive data", 1031: "Antriebsdaten"}
+        db3.comments = {1033: "Speed and count"}
+        db3.ident_es = db3.ident_es.replace(
+            '<HeaderData Version="0.1" />',
+            '<HeaderData Author="Gijs" Family="Drives" Name="ID7" Version="0.2" />',
+        )
+        server.register_program_object(0x8A12003C, 2578, "Motor", 60)
+        properties = {
+            ("DB", "3"): cli(server.port, "block-props", "DB", "3", flags=flags),
+            ("DB", "DB3"): cli(server.port, "block-props", "DB", "DB3", flags=flags),
+            ("FB", "Motor"): cli(
+                server.port, "block-props", "FB", "Motor", flags=flags
+            ),
+        }
+        client = python_client(server.port, tls_ca)
+        try:
+            for (kind, block), result in properties.items():
+                p = client.block_properties(
+                    int(block) if block.isdigit() else block, block_type=kind
+                )
+
+                def show(value: object) -> str:
+                    if value is None:
+                        return "-"
+                    if isinstance(value, dict):
+                        return ";".join(f"{k}={v}" for k, v in value.items()) or "-"
+                    return str(value)
+
+                expected_props = [
+                    f"{field} {show(getattr(p, field))}"
+                    for field in (
+                        "name", "number", "language", "load_memory", "work_memory", "block_modified_ns",
+                        "interface_modified_ns", "data_modified_ns", "last_loaded_ns", "title", "comment",
+                        "author", "family", "user_defined_id", "version", "block_type", "db_kind",
+                        "db_type_name", "db_type_number", "datablock_type",
+                    )
+                ] + [f"type_info_rid {'-' if p.type_info_rid is None else f'{p.type_info_rid:#010x}'}"]  # fmt: skip
+                expect(
+                    result.returncode == 0
+                    and result.stdout.splitlines() == expected_props,
+                    f"{label}: block-props {kind} {block} matches Python: {result.stdout!r} {expected_props} {result.stderr!r}",
+                )
+        finally:
+            client.disconnect()
+        objects = cli(server.port, "objects", flags=flags)
+        client = python_client(server.port, tls_ca)
+        try:
+            python_objects = [
+                f"{o.rid:#010x} {o.class_id} {'-' if o.number is None else o.number} {o.language or '-'} {o.name}"
+                for o in client.program_objects()
+            ]
+        finally:
+            client.disconnect()
+        expect(
+            objects.returncode == 0 and objects.stdout.splitlines() == python_objects,
+            f"{label}: objects match Python program_objects(): {objects.stdout!r} {python_objects} {objects.stderr!r}",
+        )
+        expect(
+            rust.returncode == 0
+            and rust.stdout.splitlines() == expected
+            and len(expected) >= 6,
+            f"{label}: tags match Python browse(): {rust.stdout.splitlines()} {expected} {rust.stderr!r}",
+        )
+
+
+TAG_VARIABLES = {
+    "b": ("Bool", 0, 2),
+    "by": ("Byte", 1),
+    "c": ("Char", 2),
+    "w": ("Word", 4),
+    "i": ("Int", 6),
+    "dw": ("DWord", 8),
+    "di": ("DInt", 12),
+    "r": ("Real", 16),
+    "lr": ("LReal", 20),
+    "us": ("USInt", 28),
+    "ui": ("UInt", 30),
+    "ud": ("UDInt", 32),
+    "si": ("SInt", 36),
+    "ul": ("ULInt", 40),
+    "li": ("LInt", 48),
+    "lw": ("LWord", 56),
+    "s": ("String", 64),
+    "ws": ("WString", 320),
+}
+
+
+def tag_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
+) -> None:
+    """Typed reads and writes by name, crossed with the Python client's read_values/write_values."""
+    written = {
+        "DB3.b": True,
+        "DB3.by": 200,
+        "DB3.c": "x",
+        "DB3.w": 0xBEEF,
+        "DB3.i": -1234,
+        "DB3.dw": 0xDEADBEEF,
+        "DB3.di": -100000,
+        "DB3.r": 1.5,
+        "DB3.lr": -2.25,
+        "DB3.us": 250,
+        "DB3.ui": 65000,
+        "DB3.ud": 4000000000,
+        "DB3.si": -100,
+        "DB3.ul": 2**63 + 5,
+        "DB3.li": -(2**62),
+        "DB3.lw": 0x0123456789ABCDEF,
+        "DB3.s": "hello",
+        "DB3.ws": "wörld €",
+    }
+    text = {True: "true", False: "false"}
+    with emulator(tls) as server:
+        server.register_db(3, TAG_VARIABLES, size=1024)
+        client = python_client(server.port, tls_ca)
+        try:
+            client.write_values(written)
+            got = cli(server.port, "get", *written, flags=flags)
+            expected = [
+                f"{n}={text.get(v, v) if isinstance(v, bool) else v}"
+                for n, v in written.items()
+            ]
+            expect(
+                got.returncode == 0 and got.stdout.splitlines() == expected,
+                f"{label}: get reads what Python wrote: {got.stdout!r} {got.stderr!r}",
+            )
+            whole = cli(server.port, "get", "DB3", flags=flags)
+            expect(
+                whole.returncode == 0
+                and whole.stdout.startswith("DB3={b: true, by: 200, c: x,")
+                and whole.stdout.rstrip().endswith("s: hello, ws: wörld €}"),
+                f"{label}: get of the whole DB as a struct: {whole.stdout!r} {whole.stderr!r}",
+            )
+            changes = {
+                "DB3.b": ("false", False),
+                "DB3.i": ("321", 321),
+                "DB3.r": ("-0.5", -0.5),
+                "DB3.c": ("Z", "Z"),
+                "DB3.ul": ("18446744073709551615", 2**64 - 1),
+                "DB3.s": ("bye", "bye"),
+                "DB3.ws": ("日本", "日本"),
+            }
+            failures = [
+                (name, result.stderr)
+                for name, (value, _) in changes.items()
+                if (
+                    result := cli(server.port, "set", name, value, flags=flags)
+                ).returncode
+                != 0
+            ]
+            read_back = client.read_values(list(changes))
+            expect(
+                not failures and read_back == [v for _, v in changes.values()],
+                f"{label}: set, read back by Python: {read_back} {failures}",
+            )
+            raw = cli(server.port, "read-tag", "DB3.di", flags=flags)
+            expect(
+                raw.stdout.strip() == "fffe7960",
+                f"{label}: read-tag gives the raw bytes: {raw.stdout!r} {raw.stderr!r}",
+            )
+            refused = cli(server.port, "set", "DB3.us", "256", flags=flags)
+            unknown = cli(server.port, "get", "DB3.nothing", flags=flags)
+            expect(
+                refused.returncode != 0
+                and unknown.returncode != 0
+                and client.read_value("DB3.us") == 250,
+                f"{label}: out-of-range and unknown names are refused: {refused.stderr!r} {unknown.stderr!r}",
+            )
+        finally:
+            client.disconnect()
+
+
+def reconnect_checks(
+    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+) -> None:
+    """A subscription survives reconnect() + resubscribe(), and a new data block is a program change.
+
+    The emulator does not answer the filtered EXPLORE for a type-info time, so each
+    block's first check after the change refreshes once and then stops being checked.
+    """
+    with emulator(tls) as server:
+        db = server.register_symbolic_db(
+            3, bytearray(16), 0x90000001, b"", {(2,): ("Int", 0, 0)}
+        )
+        db.write(0, b"\x00\x2a")
+        process = subprocess.Popen(
+            [
+                str(CLI),
+                *flags,
+                "127.0.0.1",
+                str(server.port),
+                "resubscribe",
+                "2",
+                "8A0E0003.2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert process.stdout is not None
+        lines = [process.stdout.readline().strip() for _ in range(3)]
+        db.write(0, b"\x04\xd2")
+        lines.append(process.stdout.readline().strip())
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate()
+        expect(
+            process.returncode == 0
+            and lines[0].startswith("before ")
+            and lines[1] == "restored generation 1"
+            and lines[2].endswith("1=002a")
+            and lines[3].endswith("1=04d2"),
+            f"{label}: a subscription restored on a new session: {lines} {stderr.strip()!r}",
+        )
+
+    with emulator(tls) as server:
+        server.register_db(3, {"speed": ("Real", 0), "count": ("Int", 4)})
+        process = subprocess.Popen(
+            [str(CLI), *flags, "127.0.0.1", str(server.port), "program-change"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert process.stdout is not None and process.stdin is not None
+        ready = process.stdout.readline().strip()
+        server.register_db(4, {"level": ("LReal", 0)})
+        try:
+            out, stderr = process.communicate("go\n", timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            out, stderr = process.communicate()
+        expect(
+            ready == "ready 2" and out.strip() == "changed true true true false 3",
+            f"{label}: a new data block is a program change, then no more: {ready!r} {out!r} {stderr.strip()!r}",
+        )
+
+
 def device_checks(
     label: str, tls: tuple[str, str] | None, flags: tuple[str, ...], tls_ca: str | None
 ) -> None:
@@ -435,16 +775,26 @@ def device_checks(
 
 
 def main() -> None:
+    # The tag checks print non-Latin text; a Windows pipe defaults to the ANSI code page.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # type: ignore[union-attr]
     if not CLI.exists():
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
     plain_checks()
     subscription_checks("plain V1", None, ())
     device_checks("plain V1", None, (), None)
+    browse_checks("plain V1", None, (), None)
+    comment_checks("plain V1", None, (), None)
+    tag_checks("plain V1", None, (), None)
+    reconnect_checks("plain V1", None, ())
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)
         subscription_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
         device_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        browse_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        comment_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        tag_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin), cert_path)
+        reconnect_checks("TLS V2", (cert_path, key_path), ("--tls-pin", pin))
     if failures:
         raise SystemExit(f"integration: {failures} checks failed")
     print("integration: all checks passed")

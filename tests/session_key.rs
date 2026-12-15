@@ -3,7 +3,7 @@
 #![cfg(feature = "std")]
 
 use s7commplus::session_key::{
-    self, BlobDraws, KeyFamily, LegitimationDraws, checksum, curve, fingerprint, present,
+    self, BlobDraws, KeyFamily, LegitimationDraws, checksum, curve, fingerprint, plcsim, present,
 };
 use serde_json::Value;
 
@@ -109,6 +109,52 @@ fn blob_known_answers() {
         assert_eq!(to_hex(&blob), case["blob"].as_str().unwrap());
         assert_eq!(to_hex(&key), case["session_key"].as_str().unwrap());
     }
+}
+
+#[test]
+fn plcsim_blob_known_answers() {
+    for case in cases(&vectors(), "plcsim_blob") {
+        let (family, public_key) = family_of(case["fingerprint"].as_str().unwrap());
+        assert_eq!(family, KeyFamily::Plcsim);
+        let draws = plcsim::PlcsimDraws {
+            key1: arr(&case["key1"]),
+            key2: arr(&case["key2"]),
+            iv: arr(&case["iv"]),
+            scalar: arr(&case["scalar"]),
+        };
+        let (blob, key) =
+            plcsim::build_blob(&public_key, &hex(&case["challenge"]), &draws).unwrap();
+        assert_eq!(to_hex(&blob), case["blob"].as_str().unwrap());
+        assert_eq!(to_hex(&key), case["session_key"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn plcsim_legitimation_blob_known_answers() {
+    for case in cases(&vectors(), "plcsim_legitimation_blob") {
+        let (_, public_key) = family_of(case["fingerprint"].as_str().unwrap());
+        let draws = plcsim::PlcsimLegitimationDraws {
+            scalar: arr(&case["scalar"]),
+            iv: arr(&case["iv"]),
+        };
+        let blob = plcsim::legitimation_blob(
+            &public_key,
+            &hex(&case["challenge"]),
+            &hex(&case["session_key"]),
+            case["password"].as_str().unwrap(),
+            &draws,
+        )
+        .unwrap();
+        assert_eq!(to_hex(&blob), case["blob"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn plcsim_random_draws_build_a_blob() {
+    let public_key = session_key::public_key("03:09013727CCBFBF3C").unwrap();
+    let (blob, _) =
+        plcsim::build_blob(&public_key, &[7u8; 20], &plcsim::PlcsimDraws::random()).unwrap();
+    assert_eq!(blob.len(), plcsim::BLOB_LENGTH);
 }
 
 #[test]

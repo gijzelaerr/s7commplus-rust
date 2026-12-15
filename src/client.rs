@@ -16,6 +16,7 @@ use crate::legitimation::{self, LegitimationMode};
 use crate::message::{self, Assembled, ItemAddress, QualifierForm, function, ids, version};
 use crate::program::{self, BlockType, ProgramObject};
 use crate::pvalue::{PValue, datatype};
+use crate::session_key::plcsim::{PlcsimDraws, PlcsimLegitimationDraws};
 use crate::session_key::{self, BlobDraws, KeyFamily, LegitimationDraws};
 use crate::subscription::{
     self, Registry, SubscriptionDiagnostics, SubscriptionItem, SubscriptionNotification,
@@ -51,8 +52,8 @@ pub struct ConnectOptions {
     /// the PLC names only its key family, or none (an S7-1500 on FW V1.8). A key id the
     /// PLC names in full wins over this.
     pub session_key_fingerprint: Option<String>,
-    /// For tests against an emulator that holds a fixed session key: use this key2 in
-    /// the SessionKey blob instead of a random one. Never set it with a real PLC.
+    /// For tests against an emulator that holds a fixed session key: use this key in the
+    /// SessionKey blob instead of a random one (key2 on real PLCs, key1 on PLCSIM). Never set it with a real PLC.
     #[doc(hidden)]
     pub test_key2: Option<[u8; 24]>,
     /// Renew the session key of a V1 SessionKey session when it is this old, before the
@@ -272,19 +273,29 @@ fn names_s7_1500(server_session_version: &[u8]) -> bool {
 }
 
 /// The 24-byte session key and the SecurityKey struct for a challenge, with fresh
-/// random draws (key2 fixed by `test_key2` for the emulator).
+/// random draws. `test_key` fixes the draw the session key derives from (key2 on real
+/// PLCs, key1 on PLCSIM) for the emulator.
 fn security_key_for(
     family: KeyFamily,
     public_key: &[u8],
     challenge: &[u8],
-    test_key2: Option<[u8; 24]>,
+    test_key: Option<[u8; 24]>,
 ) -> Result<([u8; 24], Vec<u8>)> {
     let (blob, key) = loop {
-        let mut draws = BlobDraws::random();
-        if let Some(key2) = test_key2 {
-            draws.key2 = key2;
-        }
-        match session_key::build_blob(family, public_key, challenge, &draws) {
+        let built = if family == KeyFamily::Plcsim {
+            let mut draws = PlcsimDraws::random();
+            if let Some(key1) = test_key {
+                draws.key1 = key1;
+            }
+            session_key::plcsim::build_blob(public_key, challenge, &draws)
+        } else {
+            let mut draws = BlobDraws::random();
+            if let Some(key2) = test_key {
+                draws.key2 = key2;
+            }
+            session_key::build_blob(family, public_key, challenge, &draws)
+        };
+        match built {
             Ok(result) => break result,
             Err(session_key::BlobError::Infinity) => continue,
             Err(e) => {
@@ -534,10 +545,17 @@ impl Client {
             0x34,
         );
         match &pending_key {
-            Some((_, security_key)) => {
+            Some((key, security_key)) => {
+                // PLCSIM refuses the later legitimation unless the echo carries the
+                // S7-1500 values of elements 315-318.
+                let echo = if key.family == KeyFamily::Plcsim {
+                    crate::session::patch_plcsim_server_session_version(&server_session_version)
+                } else {
+                    server_session_version.clone()
+                };
                 request.extend_from_slice(&keyed::setup_session_payload(
                     self.session_id,
-                    &server_session_version,
+                    &echo,
                     security_key,
                 ));
             }
@@ -637,11 +655,6 @@ impl Client {
         let (family, _) = session_key::parse_fingerprint(&fingerprint).ok_or_else(|| {
             Error::Protocol(format!("malformed public key fingerprint {fingerprint:?}"))
         })?;
-        if family == KeyFamily::Plcsim {
-            return Err(Error::Protocol(
-                "SessionKey sessions with S7-PLCSIM (key family 03) are not supported yet".into(),
-            ));
-        }
         let public_key = session_key::public_key(&fingerprint)
             .ok_or_else(|| Error::Protocol(format!("no bundled public key for {fingerprint}")))?;
         let (key, security_key) = security_key_for(family, &public_key, challenge, test_key2)?;
@@ -664,6 +677,12 @@ impl Client {
         let Some(current) = self.session_key.clone() else {
             return Err(Error::Argument("not a V1 SessionKey session".into()));
         };
+        if !keyed::renews_session_key(current.family) {
+            // PLCSIM Advanced resets the connection on a new key (s7commplus #83).
+            return Err(Error::Argument(
+                "S7-PLCSIM (key family 03) does not accept a session key renewal".into(),
+            ));
+        }
         self.renewing = true;
         let result = self.renew_inner(&current);
         self.renewing = false;
@@ -787,14 +806,25 @@ impl Client {
             )));
         }
         let blob = loop {
-            match session_key::legitimation_blob(
-                key.family,
-                &key.public_key,
-                &challenge,
-                &key.key,
-                password,
-                &LegitimationDraws::random(),
-            ) {
+            let built = if key.family == KeyFamily::Plcsim {
+                session_key::plcsim::legitimation_blob(
+                    &key.public_key,
+                    &challenge,
+                    &key.key,
+                    password,
+                    &PlcsimLegitimationDraws::random(),
+                )
+            } else {
+                session_key::legitimation_blob(
+                    key.family,
+                    &key.public_key,
+                    &challenge,
+                    &key.key,
+                    password,
+                    &LegitimationDraws::random(),
+                )
+            };
+            match built {
                 Ok(blob) => break blob,
                 Err(session_key::BlobError::Infinity) => continue,
                 Err(e) => {

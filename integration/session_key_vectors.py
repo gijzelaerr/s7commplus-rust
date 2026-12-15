@@ -17,6 +17,8 @@ from unittest import mock
 from s7commplus import _handshake
 from s7commplus.v1_session_key import handshake, key_derivation, legitimation
 from s7commplus.v1_session_key.keys import KeyFamily, get_public_key
+from s7commplus.v1_session_key.plcsim import authenticator as plcsim_authenticator
+from s7commplus.v1_session_key.plcsim import seed as plcsim_seed
 from s7commplus.v1_session_key.real_plc import checksum, curve, fingerprint, present
 from s7commplus.v1_session_key.utils import derive_key_id
 
@@ -65,6 +67,8 @@ def main() -> None:
         "blob": [],
         "legitimation_blob": [],
         "wire": [],
+        "plcsim_blob": [],
+        "plcsim_legitimation_blob": [],
     }
     for i in range(8):
         s = stream(f"primitive/{i}")
@@ -164,6 +168,53 @@ def main() -> None:
                 "iv": iv.hex(),
                 "blinding": blinding.hex(),
                 "prng2": prng2.hex(),
+                "blob": answer.hex(),
+            }
+        )
+    # PLCSIM (key family 03): P-256 ECIES seed and AES-GCM with a 24-bit counter.
+    plcsim_keys = ["03:09013727CCBFBF3C", "03:5A9B6B015F48D284", "03:E90B455D3CC46013"]
+    for i in range(6):
+        fp_name = plcsim_keys[i % 3]
+        public_key = get_public_key(fp_name)
+        challenge = stream(f"plcsim-challenge/{i}")[:20]
+        s = stream(f"plcsim-blob/{i}")
+        key1, key2, iv = s[0:24], s[24:48], s[48:64]
+        scalar = int.from_bytes(s[64:96], "big") % (plcsim_seed.ORDER - 1) + 1
+        blob, session_key = plcsim_authenticator.authenticate(
+            challenge, public_key, key1=key1, key2=key2, iv=iv, scalar=scalar
+        )
+        vectors["plcsim_blob"].append(
+            {
+                "fingerprint": fp_name,
+                "challenge": challenge.hex(),
+                "key1": key1.hex(),
+                "key2": key2.hex(),
+                "iv": iv.hex(),
+                "scalar": scalar.to_bytes(32, "big").hex(),
+                "blob": blob.hex(),
+                "session_key": session_key.hex(),
+            }
+        )
+        password = ["", "secret", "pässwörd"][i % 3]
+        legit_challenge = stream(f"plcsim-legitimation/{i}")[:20]
+        s = stream(f"plcsim-legitimation-draws/{i}")
+        legit_iv = s[0:16]
+        legit_scalar = int.from_bytes(s[16:48], "big") % (plcsim_seed.ORDER - 1) + 1
+        challenge_key = key_derivation.derive_challenge_encryption_key(
+            key_derivation.derive_legitimation_challenge_key(session_key)
+        )
+        seed = plcsim_seed.encrypt_seed(public_key, challenge_key, legit_scalar)
+        answer = legitimation.solve_legitimate_challenge_plcsim(
+            legit_challenge, public_key, session_key, password, seed=seed, iv=legit_iv
+        )
+        vectors["plcsim_legitimation_blob"].append(
+            {
+                "fingerprint": fp_name,
+                "challenge": legit_challenge.hex(),
+                "session_key": session_key.hex(),
+                "password": password,
+                "iv": legit_iv.hex(),
+                "scalar": legit_scalar.to_bytes(32, "big").hex(),
                 "blob": answer.hex(),
             }
         )

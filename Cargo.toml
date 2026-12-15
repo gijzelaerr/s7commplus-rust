@@ -26,7 +26,7 @@ features = ["zlib-dicts"]
 
 [features]
 default = ["std", "tls"]
-std = ["dep:sha1", "dep:sha2", "dep:aes", "dep:cbc", "dep:hmac", "dep:num-bigint", "dep:num-traits", "dep:getrandom"]
+std = ["dep:sha1", "dep:sha2", "dep:aes", "dep:cbc", "dep:hmac", "dep:num-bigint", "dep:num-traits", "dep:getrandom", "dep:p256"]
 # TLS sessions (V2/V3) and the new legitimation exchange, with rustls.
 tls = ["std", "dep:rustls", "dep:rustls-pki-types"]
 # Embeds the 19 zlib preset dictionaries the PLC compresses its XML metadata against
@@ -50,6 +50,7 @@ cbc = { version = "0.2", features = ["alloc"], optional = true }
 hmac = { version = "0.13", optional = true }
 num-bigint = { version = "0.5", default-features = false, optional = true }
 num-traits = { version = "0.2", default-features = false, optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"], optional = true }
 getrandom = { version = "0.4", features = ["std"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1", optional = true }

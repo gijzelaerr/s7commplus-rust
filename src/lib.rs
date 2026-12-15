@@ -9,7 +9,7 @@
 //!
 //! [`Client::connect`] opens a session with the options in [`ConnectOptions`]. Without
 //! TLS it speaks S7CommPlus V1 and runs the V1 SessionKey handshake when the PLC asks
-//! for one. With [`ConnectOptions::tls`] set it runs TLS inside COTP (V2/V3), as
+//! for one (S7-1200, S7-1500 and S7-PLCSIM keys). With [`ConnectOptions::tls`] set it runs TLS inside COTP (V2/V3), as
 //! S7-1200 FW ≥ V4.3 and S7-1500 FW ≥ V2.9 with secure communication require.
 //!
 //! ```no_run

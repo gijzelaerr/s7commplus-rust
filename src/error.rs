@@ -24,6 +24,8 @@ pub enum Error {
     Authentication(String),
     /// TLS failed or is required.
     Tls(String),
+    /// A sealed frame of a SessionKey session did not open; the session is closed.
+    Integrity(String),
     /// An argument is out of range.
     Argument(String),
 }
@@ -36,6 +38,7 @@ impl fmt::Display for Error {
             Error::NotConnected => f.write_str("not connected"),
             Error::Decode(e) => write!(f, "malformed reply: {e}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
+            Error::Integrity(m) => write!(f, "integrity check failed: {m}"),
             Error::ReturnValue { what, value } => {
                 write!(f, "{what} failed with return value 0x{value:016X}")
             }

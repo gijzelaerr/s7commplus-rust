@@ -6,7 +6,11 @@ Starts emulators in this process and runs target/release/s7commplus-cli against 
 - a V2 session over TLS (records inside COTP), with the certificate pinned and with a
   CA, and with a wrong pin, which must fail;
 - password legitimation over TLS, legacy (S7-1500 FW V2.9) and new (FW V3.1, AES with
-  the TLS 1.3 OMS exporter secret), with the right and a wrong password.
+  the TLS 1.3 OMS exporter secret), with the right and a wrong password;
+- V1 SessionKey sessions (S7-1200/1500 without TLS) with a key of family 01 and of
+  family 00, whole and in 8-byte fragments, with the V1 password legitimation. The
+  emulator holds a fixed session key, so both clients are given the key2 it derives
+  from (the Rust client with --test-key2).
 
 Each data check also reads back through the Python client, so both agree on the PLC's
 memory.
@@ -18,6 +22,7 @@ import datetime
 import hashlib
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,8 +38,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from s7commplus import Client
-from s7commplus.protocol import AccessLevel, ProtocolVersion
+from s7commplus.protocol import AccessLevel, DataType, ProtocolVersion
 from s7commplus.server import S7CommPlusServer
+from s7commplus.v1_session_key.key_derivation import derive_session_key
+from s7commplus.v1_session_key.real_plc import authenticator
+from s7commplus.vlq import encode_uint32_vlq
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = (
@@ -48,6 +56,61 @@ LEGACY_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V2.9"
 NEW_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V3.1"
 
 failures = 0
+
+# The SessionKey emulator's challenge, and the key2 both clients use instead of a random
+# one: the emulator cannot open the blob, so it holds the session key derived from them.
+CHALLENGE = bytes(range(20))
+KEY2 = bytes(range(100, 124))
+SESSION_KEY = derive_session_key(KEY2, CHALLENGE)
+
+
+class SessionKeyServer(S7CommPlusServer):
+    """The emulator in SessionKey mode, with the ServerSessionVersion struct id as a
+    4-byte word as a real CPU 1214C writes it (lean-s7commplus
+    integration/sessionkey_emulator.py, s7commplus#136 and #151)."""
+
+    @staticmethod
+    def _build_server_session_version_struct() -> bytes:
+        paom = b"1;6ES7 215-1AG40-0XB0 ;V4.2"
+        return (
+            bytes([0x00, DataType.STRUCT])
+            + struct.pack(">I", 314)
+            + encode_uint32_vlq(315)
+            + bytes([0x00, DataType.UDINT])
+            + encode_uint32_vlq(ProtocolVersion.V1)
+            + encode_uint32_vlq(319)
+            + bytes([0x00, DataType.WSTRING])
+            + encode_uint32_vlq(len(paom))
+            + paom
+            + bytes([0x00])
+        )
+
+
+class FamilyOnlyServer(SessionKeyServer):
+    """Names only its key family in the CreateObject reply, as some PLCs do, while it
+    still checks the SecurityKey against its full fingerprint."""
+
+    def _handle_create_object(self, seq_num: int, request_data: bytes) -> bytes:
+        full = self._public_key_fingerprint
+        self._public_key_fingerprint = full[:2] if full else full
+        try:
+            return super()._handle_create_object(seq_num, request_data)
+        finally:
+            self._public_key_fingerprint = full
+
+
+def give_python_client_key2() -> None:
+    """The Python client builds its blob with KEY2, so it derives the emulator's key."""
+    original = authenticator.RealPlcAuthenticator.__init__
+
+    def with_key2(
+        self: authenticator.RealPlcAuthenticator,
+        key1: bytes | None = None,
+        key2: bytes | None = None,
+    ) -> None:
+        original(self, key1, KEY2)
+
+    authenticator.RealPlcAuthenticator.__init__ = with_key2  # type: ignore[method-assign]
 
 
 def cli(
@@ -117,10 +180,22 @@ def certificate(directory: str) -> tuple[str, str, str]:
 
 @contextmanager
 def emulator(
-    tls: tuple[str, str] | None = None, **options: object
+    tls: tuple[str, str] | None = None,
+    fingerprint: str | None = None,
+    family_only: bool = False,
+    **options: object,
 ) -> Iterator[S7CommPlusServer]:
     version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
-    server = S7CommPlusServer(protocol_version=version, **options)  # type: ignore[arg-type]
+    if fingerprint is not None:
+        server_class = FamilyOnlyServer if family_only else SessionKeyServer
+        server: S7CommPlusServer = server_class(
+            public_key_fingerprint=fingerprint,
+            session_challenge=CHALLENGE,
+            session_key=SESSION_KEY,
+            **options,  # type: ignore[arg-type]
+        )
+    else:
+        server = S7CommPlusServer(protocol_version=version, **options)  # type: ignore[arg-type]
     server.register_raw_db(1, bytearray(range(16)))
     server.register_raw_db(7, bytearray(4))
     if tls:
@@ -328,11 +403,14 @@ def tls_checks(directory: str) -> None:
 
 
 def subscription_checks(
-    label: str, tls: tuple[str, str] | None, flags: tuple[str, ...]
+    label: str,
+    tls: tuple[str, str] | None,
+    flags: tuple[str, ...],
+    fingerprint: str | None = None,
 ) -> None:
     """A data subscription on DB3's Int (LID 2) and a missing DB9: the initial value,
     a change written in the emulator, and the error for the missing item."""
-    with emulator(tls) as server:
+    with emulator(tls, fingerprint=fingerprint) as server:
         db = server.register_symbolic_db(
             3, bytearray(16), 0x90000001, b"", {(2,): ("Int", 0, 0)}
         )
@@ -375,6 +453,114 @@ def subscription_checks(
         expect(
             later[-1].endswith("1=000b") and process.returncode == 0,
             f"{label} subscription: changes past the credit limit, then the delete: {later!r} {stderr.strip()!r}",
+        )
+
+
+def sessionkey_checks() -> None:
+    give_python_client_key2()
+    key2 = ("--test-key2", KEY2.hex())
+    for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
+        family = fingerprint[:2]
+        for max_response_pdu in (None, 8):
+            label = f"SessionKey family {family}" + (
+                ", 8-byte fragments" if max_response_pdu else ""
+            )
+            with emulator(
+                fingerprint=fingerprint, max_response_pdu=max_response_pdu
+            ) as server:
+                info = cli(server.port, "info", flags=key2)
+                expect(
+                    info.returncode == 0
+                    and f"session-key {fingerprint}" in info.stdout
+                    and "tls false" in info.stdout,
+                    f"{label}: info: {info.stdout!r} {info.stderr!r}",
+                )
+                data_checks(server.port, label, flags=key2)
+                legitimated = cli(
+                    server.port,
+                    "read",
+                    "1",
+                    "2",
+                    "4",
+                    flags=key2 + ("--password", "secret"),
+                )
+                expect(
+                    legitimated.returncode == 0
+                    and legitimated.stdout.strip() == "02030405",
+                    f"{label}: read after the V1 legitimation: {legitimated.stdout!r} {legitimated.stderr!r}",
+                )
+                wrong_key = cli(
+                    server.port, "read", "1", "0", "1", flags=("--test-key2", "00" * 24)
+                )
+                expect(
+                    wrong_key.returncode != 0,
+                    f"{label}: another session key fails: {wrong_key.stderr.strip()!r}",
+                )
+            # A renewal: the emulator serves the challenge at 303 only with a protection
+            # level and a password, and accepts one renewal to the key it is given.
+            options = {
+                "protection_level": AccessLevel.FULL_ACCESS,
+                "password": "secret",
+                "renewal_session_keys": [SESSION_KEY],
+                "max_response_pdu": max_response_pdu,
+            }
+            with emulator(fingerprint=fingerprint, **options) as server:
+                renewed = cli(server.port, "renew", flags=key2)
+                expect(
+                    renewed.returncode == 0 and renewed.stdout.strip() == "renewed",
+                    f"{label}: SessionKey renewal: {renewed.stdout!r} {renewed.stderr!r}",
+                )
+                refused = cli(server.port, "renew", flags=key2)
+                expect(
+                    refused.returncode != 0 and "refused the new key" in refused.stderr,
+                    f"{label}: a renewal the PLC refuses fails: {refused.stderr.strip()!r}",
+                )
+                after = cli(server.port, "read", "1", "2", "4", flags=key2)
+                expect(
+                    after.returncode == 0 and after.stdout.strip() == "02030405",
+                    f"{label}: a new session reads after the renewals: {after.stdout!r} {after.stderr!r}",
+                )
+
+
+def family_only_checks() -> None:
+    """A PLC that names only its key family: the client tries the family's bundled keys,
+    one session each, until the PLC accepts one (the third of family 01 here)."""
+    key2 = ("--test-key2", KEY2.hex())
+    with emulator(fingerprint="01:BD426B091F08731A", family_only=True) as server:
+        info = cli(server.port, "info", flags=key2)
+        expect(
+            info.returncode == 0 and "session-key 01:BD426B091F08731A" in info.stdout,
+            f"family-only key id: the client finds the accepted key: {info.stdout!r} {info.stderr!r}",
+        )
+        named = cli(
+            server.port,
+            "read",
+            "1",
+            "2",
+            "4",
+            flags=key2 + ("--session-key-fingerprint", "01:BD426B091F08731A"),
+        )
+        expect(
+            named.returncode == 0 and named.stdout.strip() == "02030405",
+            f"family-only key id: a named key connects at once: {named.stdout!r} {named.stderr!r}",
+        )
+        wrong = cli(
+            server.port,
+            "info",
+            flags=key2 + ("--session-key-fingerprint", "01:A95850575DF7B3DE"),
+        )
+        expect(
+            wrong.returncode != 0 and "refused the SecurityKey" in wrong.stderr,
+            f"family-only key id: a named key the PLC refuses fails: {wrong.stderr.strip()!r}",
+        )
+        other_family = cli(
+            server.port,
+            "info",
+            flags=key2 + ("--session-key-fingerprint", "00:0448ACCBD5A0BFD2"),
+        )
+        expect(
+            other_family.returncode != 0 and "does not belong" in other_family.stderr,
+            f"family-only key id: a key of another family is refused: {other_family.stderr.strip()!r}",
         )
 
 
@@ -960,6 +1146,16 @@ def main() -> None:
         raise SystemExit(f"{CLI} is missing; run cargo build --release first")
     plain_checks()
     subscription_checks("plain V1", None, ())
+
+    sessionkey_checks()
+    family_only_checks()
+    for fingerprint in ("01:BD426B091F08731A", "00:0448ACCBD5A0BFD2"):
+        subscription_checks(
+            f"SessionKey family {fingerprint[:2]}",
+            None,
+            ("--test-key2", KEY2.hex()),
+            fingerprint,
+        )
     device_checks("plain V1", None, (), None)
     browse_checks("plain V1", None, (), None)
     comment_checks("plain V1", None, (), None)

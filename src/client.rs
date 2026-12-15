@@ -209,6 +209,48 @@ pub struct Client {
 }
 
 /// Function codes whose IntegrityId comes from the read counter.
+/// The object-qualifier form of data requests (s7commplus `object_qualifier_version`):
+/// the fixed-width V1 form on a plain V1 session, the VLQ form on V2/V3 and on a V1
+/// SessionKey session. A CPU 1512SP F-1 PN FW V1.8.4 (key family 00) resets the
+/// connection on a V1 SessionKey read with the fixed form and answers the VLQ one, as
+/// s7commplus sends it; s7commplus found the same for writes and deletes on a CPU
+/// 1512SP F-1 PN FW V2.6 and a CPU 1214C FW V4.2 (`_write_delete_qualifier_version`).
+fn qualifier_form_for(protocol_version: u8, session_key: bool) -> QualifierForm {
+    if protocol_version == version::V1 && !session_key {
+        QualifierForm::Fixed
+    } else {
+        QualifierForm::Vlq
+    }
+}
+
+/// A request's bytes inside its frame: the header, then the payload with the
+/// IntegrityId (when the session sends one) before its last `integrity_tail` bytes.
+fn request_bytes(
+    function: u16,
+    sequence: u16,
+    session_id: u32,
+    flags: u8,
+    payload: &[u8],
+    integrity_id: Option<u32>,
+    integrity_tail: usize,
+) -> Vec<u8> {
+    let mut request = message::request_header(function, sequence, session_id, flags);
+    let mut integrity = Vec::new();
+    if let Some(id) = integrity_id {
+        crate::vlq::put_u32(&mut integrity, id);
+    }
+    if !integrity.is_empty() && payload.len() >= integrity_tail {
+        let split = payload.len() - integrity_tail;
+        request.extend_from_slice(&payload[..split]);
+        request.extend_from_slice(&integrity);
+        request.extend_from_slice(&payload[split..]);
+    } else {
+        request.extend_from_slice(&integrity);
+        request.extend_from_slice(payload);
+    }
+    request
+}
+
 fn reads(function: u16) -> bool {
     matches!(
         function,
@@ -861,11 +903,7 @@ impl Client {
 
     /// The object-qualifier form of this session's requests.
     pub fn qualifier_form(&self) -> QualifierForm {
-        if self.protocol_version == version::V1 {
-            QualifierForm::Fixed
-        } else {
-            QualifierForm::Vlq
-        }
+        qualifier_form_for(self.protocol_version, self.session_key.is_some())
     }
 
     fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
@@ -1067,26 +1105,21 @@ impl Client {
         flags: u8,
     ) -> Result<u16> {
         let sequence = self.next_sequence();
-        let mut request = message::request_header(function, sequence, self.session_id, flags);
-        let mut integrity = Vec::new();
         let read = reads(function);
-        if self.with_integrity_id {
-            let id = if read {
-                self.integrity_id_read
-            } else {
-                self.integrity_id_write
-            };
-            crate::vlq::put_u32(&mut integrity, id);
-        }
-        if !integrity.is_empty() && payload.len() >= integrity_tail {
-            let split = payload.len() - integrity_tail;
-            request.extend_from_slice(&payload[..split]);
-            request.extend_from_slice(&integrity);
-            request.extend_from_slice(&payload[split..]);
+        let integrity = self.with_integrity_id.then_some(if read {
+            self.integrity_id_read
         } else {
-            request.extend_from_slice(&integrity);
-            request.extend_from_slice(payload);
-        }
+            self.integrity_id_write
+        });
+        let request = request_bytes(
+            function,
+            sequence,
+            self.session_id,
+            flags,
+            payload,
+            integrity,
+            integrity_tail,
+        );
         let frame = match &self.session_key {
             Some(key) => keyed::seal_v3(&key.key, &request),
             None => message::encode_frame(self.protocol_version, &request),
@@ -2768,5 +2801,52 @@ mod names_s7_1500_tests {
         assert!(super::names_s7_1500(b"1;6AG1 511-1AK02-2AB0 ;V2.9"));
         assert!(!super::names_s7_1500(b"1;6ES7 215-1AG40-0XB0 ;V4.2"));
         assert!(!super::names_s7_1500(b"1;6ES7 51"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The symbolic read of DB1 LID 1 that a CPU 1512SP F-1 PN FW V1.8.4 (key family
+    /// 00) accepts in a V1 SessionKey session, byte for byte as s7commplus sent it in the
+    /// lab (99 bytes with the frame header and trailer): the qualifier in the VLQ form,
+    /// then IntegrityId 2 before the four-byte fill. The fixed form made the request two
+    /// bytes longer, and the PLC reset the connection.
+    #[test]
+    fn v1_sessionkey_read_matches_the_frame_a_1500_accepts() {
+        let form = qualifier_form_for(version::V1, true);
+        let address = ItemAddress::symbolic(0x8a0e_0001, vec![1]);
+        let payload = message::read_payload(&[address], form);
+        let request = request_bytes(
+            function::GET_MULTI_VARIABLES,
+            5,
+            0x3a3,
+            0x34,
+            &payload,
+            Some(2),
+            4,
+        );
+        assert_eq!(
+            request,
+            unhex(
+                "310000054c00000005000003a3340000000001050088d0b8800102937601000004e8896900120000\
+                 0000896a001300896b000400000200000000"
+            )
+        );
+    }
+
+    #[test]
+    fn plain_v1_keeps_the_fixed_qualifier() {
+        assert_eq!(qualifier_form_for(version::V1, false), QualifierForm::Fixed);
+        assert_eq!(qualifier_form_for(version::V2, false), QualifierForm::Vlq);
+        assert_eq!(qualifier_form_for(version::V3, false), QualifierForm::Vlq);
     }
 }

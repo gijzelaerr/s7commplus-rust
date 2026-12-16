@@ -1,4 +1,4 @@
-//! A bounded reader over a byte slice, as lean-s7's `Cursor`: every read checks the
+//! A bounded reader over a byte slice, as s7-lean's `Cursor`: every read checks the
 //! remaining length first and never indexes past the input.
 
 use crate::{DecodeError, vlq};

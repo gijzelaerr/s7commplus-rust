@@ -65,7 +65,7 @@ jobs:
         run: python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" target/release/s7commplus-decode-oracle${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: The client against the s7commplus emulator
         run: |
-          python -m pip install --quiet "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@$(cat S7COMMPLUS_PIN)"
+          python -m pip install --quiet "s7commplus @ git+https://github.com/gijzelaerr/s7commplus-python@$(cat S7COMMPLUS_PIN)"
           python integration/run.py
       - name: The SessionKey known answers match the pinned s7commplus
         if: runner.os == 'Linux'

@@ -12,10 +12,21 @@ PLCs speak. It is pure Rust and needs no native libraries:
 - reads and writes data blocks and the I/Q/M areas, and symbolic tags by name as typed values
 - covers data subscriptions, alarms, CPU state, clock, identification, block properties and TIA comments
 
+> [!WARNING]
+> This is an unofficial implementation, not a Siemens product, and it has been tested
+> against the s7commplus-python emulator only. Use it only with an isolated,
+> non-safety-critical controller.
+
+## Install
+
 ```toml
 [dependencies]
 s7commplus-rust = "0.1"
 ```
+
+The crate is imported as `s7commplus`.
+
+## Quick start
 
 ```rust
 use s7commplus::{Client, ConnectOptions};
@@ -29,12 +40,11 @@ fn main() -> Result<(), s7commplus::Error> {
 }
 ```
 
-See the [documentation](https://docs.rs/s7commplus-rust) and the [examples](examples).
-`cargo install s7commplus-rust` installs `s7commplus-cli`, a small command-line client.
+## Documentation
 
-> [!WARNING]
-> This is not a Siemens product, and so far it has been tested against an emulator only.
-> Use it only with an isolated PLC that is not safety-critical.
+- [API documentation](https://docs.rs/s7commplus-rust) (docs.rs)
+- [Examples](examples)
+- `cargo install s7commplus-rust` installs `s7commplus-cli`, a small command-line client
 
 ## Testing on a real PLC
 
@@ -58,24 +68,25 @@ This project is one of a family of open-source Siemens S7 libraries and tools:
 
 **Classic S7 (S7-300/400, and PUT/GET on S7-1200/1500)**
 
-- [python-snap7](https://github.com/gijzelaerr/python-snap7): pure Python client, server emulator and tools.
-- [lean-s7](https://github.com/gijzelaerr/lean-s7): Lean 4 implementation with machine-checked codec properties and a language-neutral conformance corpus.
+- [python-snap7](https://github.com/gijzelaerr/python-snap7): Python client, server emulator and tools (`pip install python-snap7`).
+- [s7-lean](https://github.com/gijzelaerr/s7-lean): Lean 4 implementation with machine-checked codec properties; its conformance corpus checks python-snap7.
 
 **S7CommPlus (S7-1200/1500)**
 
-- [s7commplus](https://github.com/gijzelaerr/s7commplus-python): Python client and server emulator (`pip install s7commplus`); the behavioural reference for the other implementations.
-- [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean): Lean 4 implementation with machine-checked codec properties; its conformance corpus checks the ports below.
+- [s7commplus-python](https://github.com/gijzelaerr/s7commplus-python): Python client and server emulator (`pip install s7commplus`); the behavioural reference for the other implementations.
+- [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean): Lean 4 implementation with machine-checked codec properties; its conformance corpus checks the other implementations.
 - [s7commplus-c](https://github.com/gijzelaerr/s7commplus-c): C11 client with a header-only C++17 wrapper.
 - [s7commplus-go](https://github.com/gijzelaerr/s7commplus-go): Go client.
 - [s7commplus-java](https://github.com/gijzelaerr/s7commplus-java): Java client.
 
-**Applications and test material**
+**Applications, research and test material**
 
-- [ha-s7](https://github.com/gijzelaerr/ha-s7): Home Assistant integration built on python-snap7 and s7commplus.
+- [ha-s7](https://github.com/gijzelaerr/ha-s7): Home Assistant integration built on python-snap7 and s7commplus-python.
 - [s7-ground-truth](https://github.com/gijzelaerr/s7-ground-truth): TIA Portal test project with expected values, for checking S7 client libraries against real PLCs.
+- [s7commplus-research](https://github.com/gijzelaerr/s7commplus-research): Research behind the V1 SessionKey implementation of s7commplus-python.
 
-## Licence
+## License
 
-MIT. The V1 SessionKey code derives from HarpoS7 ([MIT](LICENSE-HarpoS7)). The optional
+MIT; see [LICENSE](LICENSE). The V1 SessionKey code derives from HarpoS7 ([MIT](LICENSE-HarpoS7)). The optional
 `zlib-dicts` feature embeds LGPL-3.0 dictionary data
 ([notice](zlib_dicts/NOTICE-S7CommPlusDriver)).

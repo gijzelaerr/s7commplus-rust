@@ -149,6 +149,80 @@ fn firmware_number(field: &[char]) -> Option<u32> {
     Some(value(major) * 100 + value(minor))
 }
 
+/// `field` without the upper-case ASCII `prefix`, matched in any case.
+fn drop_prefix_any_case<'a>(field: &'a [char], prefix: &str) -> Option<&'a [char]> {
+    let n = prefix.len();
+    if field.len() < n
+        || !field[..n]
+            .iter()
+            .zip(prefix.chars())
+            .all(|(c, p)| c.to_ascii_uppercase() == p)
+    {
+        return None;
+    }
+    Some(&field[n..])
+}
+
+fn trim_spaces(field: &[char]) -> &[char] {
+    let n = field.iter().take_while(|&&c| is_ascii_space(c)).count();
+    &field[n..]
+}
+
+/// The series digit of an order number as s7commplus `_parse_paom_string` picks it: `5` for
+/// a SINUMERIK ONE (`6FC5 5xx`, `6FC5 317`), the `2` or `5` after `6AG2` for a SIPLUS RAIL
+/// number, else the last model number's.
+fn order_number_series(field: &[char]) -> Option<char> {
+    if let Some(rest) = drop_prefix_any_case(field, "6FC5") {
+        let rest = trim_spaces(rest);
+        let sinumerik = rest.len() >= 3
+            && ((rest[0] == '5' && rest[1].is_ascii_digit() && rest[2].is_ascii_digit())
+                || rest[..3] == ['3', '1', '7']);
+        if sinumerik {
+            return Some('5');
+        }
+    }
+    if let Some(rest) = drop_prefix_any_case(trim_spaces(field), "6AG2") {
+        let rest = trim_spaces(rest);
+        if rest.len() >= 3
+            && matches!(rest[0], '2' | '5')
+            && rest[1].is_ascii_digit()
+            && rest[2].is_ascii_digit()
+        {
+            return Some(rest[0]);
+        }
+    }
+    model_series(field)
+}
+
+/// Whether an order number is an S7-1200 G2's, as s7commplus `_S7_1200_G2_ORDER_NUMBER`
+/// matches it: an S7-1200 number (`21x`) whose second group has a `5` in its fourth place
+/// (`6ES7 214-1AH50-0XB0`, `6ES7 216-1AL51-0XB0`, `6AG1 214-1AF50-2XB0`).
+fn is_s7_1200_g2(field: &[char]) -> bool {
+    let field = trim_spaces(field);
+    let Some((&'6', rest)) = field.split_first() else {
+        return false;
+    };
+    let rest = match drop_prefix_any_case(rest, "ES7") {
+        Some(rest) => rest,
+        None => match drop_prefix_any_case(rest, "AG") {
+            Some([d, rest @ ..]) if d.is_ascii_digit() => rest,
+            _ => return false,
+        },
+    };
+    let p = trim_spaces(rest);
+    p.len() >= 10
+        && p[0] == '2'
+        && p[1] == '1'
+        && p[2].is_ascii_digit()
+        && p[3] == '-'
+        && p[4].is_ascii_digit()
+        && p[5].is_ascii_alphabetic()
+        && p[6].is_ascii_alphabetic()
+        && p[7] == '5'
+        && p[8].is_ascii_digit()
+        && p[9] == '-'
+}
+
 fn parse_paom(text: &str) -> Option<(char, u32)> {
     if text.contains('\n') {
         return None;
@@ -159,7 +233,7 @@ fn parse_paom(text: &str) -> Option<(char, u32)> {
     }
     let model: Vec<char> = fields[1].chars().collect();
     let firmware: Vec<char> = fields[fields.len() - 1].chars().collect();
-    Some((model_series(&model)?, firmware_number(&firmware)?))
+    Some((order_number_series(&model)?, firmware_number(&firmware)?))
 }
 
 /// The exchange the firmware of a device string expects, `None` when it does not support
@@ -170,7 +244,7 @@ pub fn decide_mode(text: &str) -> Option<LegitimationMode> {
     match series {
         '5' if firmware < 209 => None,
         '5' => Some(if firmware < 301 { Legacy } else { New }),
-        '2' if text.to_ascii_uppercase().contains("50-0XB0") => Some(New),
+        '2' if is_s7_1200_g2(&text.split(';').nth(1)?.chars().collect::<Vec<char>>()) => Some(New),
         '2' if firmware < 403 => None,
         '2' => Some(if firmware < 407 { Legacy } else { New }),
         '6' if firmware < 2109 => None,
@@ -203,5 +277,31 @@ mod tests {
             decide_mode("1;6ES7 214-1AG40-0XB0;V4.5"),
             Some(LegitimationMode::Legacy)
         );
+    }
+
+    /// The S7-1200 G2, SIPLUS RAIL and SINUMERIK ONE numbers of TIA Portal V21.1's catalog.
+    #[test]
+    fn g2_siplus_rail_and_sinumerik_modes() {
+        use LegitimationMode::*;
+        for (device, mode) in [
+            ("1;6ES7 212-1AE50-0XB0 ;V1.0", Some(New)),
+            ("1;6ES7 216-1AL51-0XB0;V4.2", Some(New)),
+            ("1;6ES7 217-1AM51-0XB0 ;V4.2", Some(New)),
+            ("1;6AG1 214-1AH50-7XB0;V4.2", Some(New)),
+            ("1;6AG1 214-1AF50-2XB0;V4.2", Some(New)),
+            ("1;6AG2 214-1HH50-4XB0;V4.1", Some(New)),
+            ("1; 6ag1 214-1ah50-7xb0;V4.2", Some(New)),
+            ("1;6AG2 212-1AE40-1XB0;V4.2", None),
+            ("1;6AG2 214-1AG40-1XB0;V4.7", Some(New)),
+            ("1;6AG2 516-3FP03-4AB0;V3.0", Some(Legacy)),
+            ("1;6AG2 516-3FP03-4AB0;V4.2", Some(New)),
+            ("1;6AG1 214-1AG40-2XB0;V4.2", None),
+            ("1;60S7 212-1AE50-0XB0 ;V1.0", None),
+            ("1;6FC5 518-4FP00-5AB1;V3.1", Some(New)),
+            ("1;6FC5 317-4AA01-0AB0;V2.9", Some(Legacy)),
+            ("1;6FC5 371-0AA30-0AA0;V3.1", None),
+        ] {
+            assert_eq!(decide_mode(device), mode, "{device}");
+        }
     }
 }

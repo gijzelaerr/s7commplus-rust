@@ -167,6 +167,69 @@ fn reference_list(out: &mut Vec<u8>, items: &[SubscriptionItem], change_counter:
     }
 }
 
+/// Decodes a subscription's reference list attribute value (a UDInt array: the list
+/// header with the change counter, then per item its header, reference id, access area,
+/// symbol CRC, sub-area and LIDs), the inverse of what [`subscription_request`] sends:
+/// the change counter and the items (s7commplus-lean `Subscription.decodeReferenceList`).
+pub fn decode_reference_list(
+    cursor: &mut crate::cursor::Cursor,
+) -> Result<(u8, Vec<SubscriptionItem>), crate::DecodeError> {
+    let start = cursor.offset();
+    if cursor.u8()? != 0x20 || cursor.u8()? != datatype::UDINT {
+        return Err(crate::DecodeError::Invalid {
+            offset: start,
+            what: "the reference list is not a UDInt array",
+        });
+    }
+    let count = cursor.vlq_u32()?;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        values.push(cursor.vlq_u32()?);
+    }
+    let malformed = crate::DecodeError::Invalid {
+        offset: cursor.offset(),
+        what: "malformed subscription reference list",
+    };
+    let [header, 0, count, rest @ ..] = values.as_slice() else {
+        return Err(malformed);
+    };
+    if header & 0xffff != 0 || header >> 24 != 0x80 {
+        return Err(malformed);
+    }
+    let mut items = Vec::new();
+    let mut rest = rest;
+    for _ in 0..*count {
+        let [
+            item_header,
+            reference_id,
+            0,
+            access_area,
+            symbol_crc,
+            sub_area,
+            tail @ ..,
+        ] = rest
+        else {
+            return Err(malformed);
+        };
+        let ids = (item_header & 0xffff) as usize;
+        if item_header >> 16 != 0x8004 || ids < 2 || ids - 1 > tail.len() {
+            return Err(malformed);
+        }
+        items.push(SubscriptionItem {
+            access_area: *access_area,
+            lids: tail[..ids - 1].to_vec(),
+            access_sub_area: Some(*sub_area),
+            symbol_crc: *symbol_crc,
+            reference_id: *reference_id,
+        });
+        rest = &tail[ids - 1..];
+    }
+    if !rest.is_empty() {
+        return Err(malformed);
+    }
+    Ok((((header >> 16) & 0xff) as u8, items))
+}
+
 /// The settings of a data subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubscriptionSettings {

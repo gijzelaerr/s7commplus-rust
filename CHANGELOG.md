@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The decoder oracle answers all 44 kinds of the s7commplus-lean 1.1.0 conformance corpus (was 12).
+- Fixed: SystemEvents of 17 to 19 bytes failed the reply; a SystemEvent between the fragments of a
+  reply, or without its trailer, broke reassembly.
+- Fixed: a read the PLC refused as a whole now fails each item with its return value; a write reply
+  is refused unless it answers per item, and duplicate item numbers are a protocol error.
+- Fixed: object and block names are UTF-8, then Latin-1 (s7commplus-python #326); a name sent as a
+  BLOB is read; know-how protection follows the value (a zero WORD is unprotected).
+- Fixed: a top-level Bool reads its optimized bit from the BitoffsetinfoFlags (s7commplus-python #310).
+- Fixed: a standard zlib stream must end with its Adler-32, as `zlib.decompress` checks. The
+  inflater is now zlib-exact on edge cases (own implementation; `miniz_oxide` is no longer used).
+- Fixed: device strings are stripped like Python's `str.strip` (also 0x1C to 0x1F).
+- Fixed: comment candidates keep the last value of a repeated attribute and the documents' order.
+- Alarm texts sent as a struct are read, and a NULL alarm state reads as unknown.
 - Password legitimation picks the new exchange for every S7-1200 G2, not only the order numbers
   ending in `50-0XB0`: the CPU 1216C/1217C G2 (`51-0XB0`) and every SIPLUS G2 got none at V4.2,
   so no password was sent. SIPLUS RAIL (`6AG2 ...`) order numbers are read too, and a

@@ -116,7 +116,10 @@ pub struct ProgramObject {
     pub name: String,
     /// Block language, when the reply carries `Block.BlockLanguage`.
     pub language: Option<String>,
-    /// Whether the reply carries `Block.KnowhowProtected`.
+    /// The code of [`language`](Self::language), e.g. 4 for SCL.
+    pub language_code: Option<u16>,
+    /// Whether `Block.KnowhowProtected` is a nonzero integer or any other value
+    /// (s7commplus: CPUs send it as a WORD, 0 when the block is not protected).
     pub knowhow_protected: bool,
     /// `Block.Unlinked`; false when the reply does not carry it.
     pub unlinked: bool,
@@ -144,7 +147,8 @@ impl ProgramObject {
 }
 
 /// A block name: a WString whose ASCII may come one byte per character (S7-1500), so
-/// text with a NUL is UTF-16BE and text without one Latin-1 (s7commplus).
+/// text with a NUL is UTF-16BE and text without one UTF-8, or Latin-1 when it is not
+/// valid UTF-8 (s7commplus `decode_object_name`, issue #325).
 pub fn object_name(raw: &[u8]) -> String {
     let text: String = if raw.contains(&0) {
         let units: Vec<u16> = raw
@@ -154,12 +158,18 @@ pub fn object_name(raw: &[u8]) -> String {
             .map(|c| u16::from_be_bytes(*c))
             .collect();
         let mut text = String::from_utf16_lossy(&units);
-        if raw.len() % 2 == 1 {
+        // Python's decoder replaces a byte left over, together with a high surrogate
+        // right before it, by one U+FFFD.
+        let high_last = units.last().is_some_and(|u| (0xd800..0xdc00).contains(u));
+        if raw.len() % 2 == 1 && !high_last {
             text.push(char::REPLACEMENT_CHARACTER);
         }
         text
     } else {
-        raw.iter().map(|b| char::from(*b)).collect()
+        match core::str::from_utf8(raw) {
+            Ok(text) => String::from(text),
+            Err(_) => raw.iter().map(|b| char::from(*b)).collect(),
+        }
     };
     String::from(text.trim_end_matches('\0'))
 }
@@ -180,6 +190,7 @@ pub fn program_objects(trees: &[Vec<Item>]) -> Vec<ProgramObject> {
                 class_id: *class_id,
                 name: String::new(),
                 language: None,
+                language_code: None,
                 knowhow_protected: false,
                 unlinked: false,
                 block_number: None,
@@ -198,24 +209,46 @@ pub fn program_objects(trees: &[Vec<Item>]) -> Vec<ProgramObject> {
                     _ => None,
                 };
                 match (*id, scalar) {
-                    (ids::OBJECT_VARIABLE_TYPE_NAME, Some(PValue::WString(raw))) => {
-                        top.name = object_name(raw)
+                    // s7commplus decodes the bytes of whatever value the name has
+                    (ids::OBJECT_VARIABLE_TYPE_NAME, _) => {
+                        top.name = object_name(&value.raw_bytes())
                     }
                     // a fixed-width USINT or UINT by firmware, never a VLQ
                     (BLOCK_LANGUAGE, Some(PValue::USInt(code))) => {
-                        top.language = Some(block_language_name(u16::from(*code)))
+                        top.language = Some(block_language_name(u16::from(*code)));
+                        top.language_code = Some(u16::from(*code));
                     }
                     (BLOCK_LANGUAGE, Some(PValue::UInt(code) | PValue::Word(code))) => {
-                        top.language = Some(block_language_name(*code))
+                        top.language = Some(block_language_name(*code));
+                        top.language_code = Some(*code);
                     }
+                    (
+                        BLOCK_KNOWHOW_PROTECTED,
+                        Some(
+                            v @ (PValue::USInt(_)
+                            | PValue::UInt(_)
+                            | PValue::UDInt(_)
+                            | PValue::Byte(_)
+                            | PValue::Word(_)
+                            | PValue::DWord(_)),
+                        ),
+                    ) => top.knowhow_protected = v.raw_bytes().iter().any(|b| *b != 0),
                     (BLOCK_KNOWHOW_PROTECTED, _) => top.knowhow_protected = true,
-                    (BLOCK_UNLINKED, Some(v)) => {
-                        top.unlinked = v.raw_bytes().first().is_some_and(|b| *b != 0)
+                    (BLOCK_UNLINKED, _) => {
+                        if let Some(first) = value.raw_bytes().first() {
+                            top.unlinked = *first != 0;
+                        }
                     }
                     // UINT on an S7-1500, UDINT from the emulator
                     (BLOCK_NUMBER, Some(PValue::UInt(n))) => top.block_number = Some(u32::from(*n)),
                     (BLOCK_NUMBER, Some(PValue::UDInt(n))) => top.block_number = Some(*n),
                     _ => {}
+                }
+            }
+            // Struct 0xD77 (Mode, Password): built in s7commplus, not seen on a PLC.
+            Item::AttributeStruct(BLOCK_KNOWHOW_PROTECTED, _) => {
+                if let Some(top) = stack.last_mut() {
+                    top.knowhow_protected = true;
                 }
             }
             _ => {}
@@ -270,5 +303,25 @@ mod tests {
         assert!(fb.knowhow_protected && !fb.is_datablock());
         assert_eq!(fb.block_type(), Some(BlockType::Fb));
         assert_eq!((objects[1].rid, objects[1].number()), (3, None));
+    }
+
+    #[test]
+    fn utf8_names_and_know_how_values() {
+        assert_eq!(object_name("Pumpe_Öl".as_bytes()), "Pumpe_Öl");
+        let block = |knowhow: PValue| {
+            alloc::vec![alloc::vec![
+                Item::ObjectStart {
+                    relation_id: 0x8a12_003c,
+                    class_id: class::FB,
+                    class_flags: 0,
+                    attribute_id: 0,
+                    attribute_flags: 0,
+                },
+                Item::Attribute(BLOCK_KNOWHOW_PROTECTED, Value::Scalar(knowhow)),
+                Item::ObjectEnd,
+            ]]
+        };
+        assert!(!program_objects(&block(PValue::Word(0)))[0].knowhow_protected);
+        assert!(program_objects(&block(PValue::Word(0x100)))[0].knowhow_protected);
     }
 }

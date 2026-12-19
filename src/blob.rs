@@ -7,10 +7,9 @@
 //! with the `zlib-dicts` feature; without it, [`dictionary`] finds none and streams
 //! that need one fail with [`BlobError::UnknownDictionary`].
 
+use crate::inflate::{Inflate, inflate};
 use alloc::string::String;
 use alloc::vec::Vec;
-use miniz_oxide::inflate::TINFLStatus;
-use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
 /// The identity of a preset dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,54 +268,76 @@ pub fn inflate_raw(
     dictionary: &[u8],
     max_output: usize,
 ) -> Result<Vec<u8>, BlobError> {
-    let mut state = DecompressorOxide::new();
-    let mut out = dictionary.to_vec();
-    let mut position = dictionary.len();
-    let mut input = deflate;
-    out.resize(position + 4096, 0);
-    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    loop {
-        let (status, consumed, written) = decompress(&mut state, input, &mut out, position, flags);
-        input = &input[consumed..];
-        position += written;
-        match status {
-            TINFLStatus::Done => break,
-            TINFLStatus::HasMoreOutput => {
-                if position - dictionary.len() >= max_output {
-                    return Err(BlobError::TooLarge);
-                }
-                let grown = (out.len() * 2).min(dictionary.len() + max_output + 1);
-                out.resize(grown, 0);
-            }
-            _ => return Err(BlobError::Corrupt),
+    match inflate(deflate, dictionary, max_output) {
+        (Inflate::Done, text, _) => Ok(text),
+        (Inflate::TooLarge, _, _) => Err(BlobError::TooLarge),
+        _ => Err(BlobError::Corrupt),
+    }
+}
+
+/// Adler-32 (RFC 1950) of `data`.
+pub fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
         }
+        a %= 65521;
+        b %= 65521;
     }
-    out.truncate(position);
-    let text = out.split_off(dictionary.len());
-    if text.len() > max_output {
-        return Err(BlobError::TooLarge);
-    }
-    Ok(text)
+    b << 16 | a
 }
 
 /// Decompresses the zlib stream at the start of `data` to text, with its preset
-/// dictionary when the header asks for one. Bytes after the stream are ignored.
+/// dictionary when the header asks for one. A stream without one must end with the
+/// Adler-32 of its output, as `zlib.decompress` checks; after a preset-dictionary
+/// stream's final block nothing is read. Bytes after the stream are ignored.
 pub fn decompress_blob(data: &[u8]) -> Result<String, BlobError> {
+    decompress_with(data, dictionary).map_err(|(error, _)| error)
+}
+
+/// [`decompress_blob`] with the dictionaries `lookup` finds by Adler-32. The flag tells
+/// whether the error is a preset-dictionary stream cut short.
+fn decompress_with<'d>(
+    data: &[u8],
+    lookup: impl Fn(u32) -> Option<&'d [u8]>,
+) -> Result<String, (BlobError, bool)> {
+    let corrupt = (BlobError::Corrupt, false);
     let [cmf, flg, ..] = *data else {
-        return Err(BlobError::Corrupt);
+        return Err(corrupt);
     };
     if cmf & 0x0f != 8 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
-        return Err(BlobError::Corrupt);
+        return Err(corrupt);
     }
     let bytes = if flg & 0x20 != 0 {
-        let header = data.get(2..6).ok_or(BlobError::Corrupt)?;
+        let header = data.get(2..6).ok_or(corrupt.clone())?;
         let adler = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let dict = dictionary(adler).ok_or(BlobError::UnknownDictionary(adler))?;
-        inflate_raw(&data[6..], dict, MAX_OUTPUT)?
+        let dict = lookup(adler).ok_or((BlobError::UnknownDictionary(adler), false))?;
+        match inflate(&data[6..], dict, MAX_OUTPUT) {
+            (Inflate::Done, text, _) => text,
+            (Inflate::Truncated, _, _) => return Err((BlobError::Corrupt, true)),
+            (Inflate::TooLarge, _, _) => return Err((BlobError::TooLarge, false)),
+            (Inflate::Corrupt, _, _) => return Err(corrupt),
+        }
     } else {
-        inflate_raw(&data[2..], &[], MAX_OUTPUT)?
+        match inflate(&data[2..], &[], MAX_OUTPUT) {
+            (Inflate::Done, text, consumed) => {
+                let trailer = data
+                    .get(2 + consumed..6 + consumed)
+                    .ok_or(corrupt.clone())?;
+                if u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]])
+                    != adler32(&text)
+                {
+                    return Err(corrupt);
+                }
+                text
+            }
+            (Inflate::TooLarge, _, _) => return Err((BlobError::TooLarge, false)),
+            _ => return Err(corrupt),
+        }
     };
-    String::from_utf8(bytes).map_err(|_| BlobError::NotUtf8)
+    String::from_utf8(bytes).map_err(|_| (BlobError::NotUtf8, false))
 }
 
 /// The offset and preset of every preset-dictionary zlib header in `data`, in order. A
@@ -376,8 +397,31 @@ pub fn find_preset_stream(data: &[u8], kinds: &[&str]) -> Option<usize> {
 }
 
 /// The first zlib stream in `data` that decompresses, preset-dictionary streams
-/// (`78 7D`) first, then the standard headers (s7commplus `find_and_decompress`).
+/// (`78 7D`) first, then the standard headers, each magic at its first occurrence
+/// (s7commplus `find_and_decompress`).
 pub fn find_and_decompress(data: &[u8]) -> Option<String> {
+    find_and_decompress_in(data, dictionary).ok().flatten()
+}
+
+/// [`find_and_decompress`] with the given preset dictionaries instead of the built-in
+/// ones, refusing (`Err(DecodeError::Truncated)`) a reply whose preset-dictionary stream is cut short: Python's
+/// `zlib.decompressobj` returns the part inflated so far, which is no document
+/// (s7commplus-lean `ExploreXml.findAndDecompress`). For conformance checks.
+#[doc(hidden)]
+pub fn find_and_decompress_with(
+    data: &[u8],
+    dictionaries: &[&[u8]],
+) -> Result<Option<String>, crate::DecodeError> {
+    find_and_decompress_in(data, |adler| {
+        dictionaries.iter().copied().find(|d| adler32(d) == adler)
+    })
+    .map_err(|()| crate::DecodeError::Truncated)
+}
+
+fn find_and_decompress_in<'d>(
+    data: &[u8],
+    lookup: impl Fn(u32) -> Option<&'d [u8]> + Copy,
+) -> Result<Option<String>, ()> {
     for magic in [
         [0x78, 0x7d],
         [0x78, 0x01],
@@ -385,11 +429,32 @@ pub fn find_and_decompress(data: &[u8]) -> Option<String> {
         [0x78, 0x9c],
         [0x78, 0xda],
     ] {
-        if let Some(position) = data.windows(2).position(|w| w == magic)
-            && let Ok(text) = decompress_blob(&data[position..])
-        {
-            return Some(text);
+        let Some(position) = data.windows(2).position(|w| w == magic) else {
+            continue;
+        };
+        match decompress_with(&data[position..], lookup) {
+            Ok(text) => return Ok(Some(text)),
+            Err((_, true)) => return Err(()),
+            Err(_) => {}
         }
     }
-    None
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_standard_stream_must_end_with_its_adler32() {
+        // A stored block holding "A"; adler32("A") = 0x00420042.
+        let good = [
+            0x78, 0x01, 0x01, 0x01, 0x00, 0xfe, 0xff, 0x41, 0x00, 0x42, 0x00, 0x42,
+        ];
+        assert_eq!(adler32(b"A"), 0x0042_0042);
+        assert_eq!(decompress_blob(&good).as_deref(), Ok("A"));
+        let mut bad = good;
+        bad[11] = 0x43;
+        assert!(decompress_blob(&bad).is_err());
+    }
 }

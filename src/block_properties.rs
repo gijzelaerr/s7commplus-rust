@@ -118,6 +118,10 @@ pub struct BlockProperties {
     pub title: Vec<(String, String)>,
     /// Comment per language tag.
     pub comment: Vec<(String, String)>,
+    /// The titles as sent: each LCID with the WString's bytes.
+    pub title_raw: Vec<(u32, Vec<u8>)>,
+    /// The comments as sent: each LCID with the WString's bytes.
+    pub comment_raw: Vec<(u32, Vec<u8>)>,
     pub author: Option<String>,
     pub family: Option<String>,
     /// Header "User-defined ID" (`Name` in the PLC's document).
@@ -219,23 +223,20 @@ fn nanoseconds(attributes: &[(u32, &Value)], id: u32) -> Option<u64> {
     }
 }
 
-fn name(raw: &[u8]) -> String {
-    // A NUL means UTF-16, else one byte per character, read as UTF-8 (s7commplus).
-    let text = if raw.contains(&0) {
-        let units: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_be_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(raw).into_owned()
-    };
-    String::from(text.trim_end_matches('\0'))
+fn texts(attributes: &[(u32, &Value)], id: u32) -> Vec<(String, String)> {
+    raw_texts(attributes, id)
+        .into_iter()
+        .map(|(lcid, text)| {
+            (
+                language_tag(lcid),
+                String::from_utf8_lossy(&text).into_owned(),
+            )
+        })
+        .collect()
 }
 
-fn texts(attributes: &[(u32, &Value)], id: u32) -> Vec<(String, String)> {
+/// The non-empty texts of a sparse WString array, each with its LCID.
+fn raw_texts(attributes: &[(u32, &Value)], id: u32) -> Vec<(u32, Vec<u8>)> {
     match attributes.iter().find(|(a, _)| *a == id).map(|(_, v)| *v) {
         Some(Value::Sparse {
             datatype: datatype::WSTRING,
@@ -243,10 +244,9 @@ fn texts(attributes: &[(u32, &Value)], id: u32) -> Vec<(String, String)> {
         }) => entries
             .iter()
             .filter_map(|(key, value)| match value {
-                PValue::WString(text) if !text.is_empty() => Some((
-                    language_tag(key.wrapping_sub(1)),
-                    String::from_utf8_lossy(text).into_owned(),
-                )),
+                PValue::WString(text) if !text.is_empty() => {
+                    Some((key.wrapping_sub(1), text.clone()))
+                }
                 _ => None,
             })
             .collect(),
@@ -311,19 +311,14 @@ pub fn parse(trees: &[Vec<Item>], relation_id: u32) -> Result<BlockProperties, P
         }
         _ => None,
     };
-    let document = ident_text
-        .as_deref()
-        .and_then(|text| roxmltree::Document::parse(text).ok());
-    let header = element_attributes(document.as_ref(), "HeaderData");
     let number = unsigned(&attributes, BLOCK_NUMBER);
     let type_info_rid = match scalar(&attributes, DB_TYPE_INFO_RID) {
         Some(PValue::Rid(rid)) => Some(*rid),
         _ => None,
     };
-    let block_type = BlockType::of_class(class_id);
     let mut properties = BlockProperties {
         name: match scalar(&attributes, ids::OBJECT_VARIABLE_TYPE_NAME) {
-            Some(PValue::WString(raw)) => Some(name(raw)),
+            Some(PValue::WString(raw)) => Some(crate::program::object_name(raw)),
             _ => None,
         },
         number,
@@ -336,25 +331,38 @@ pub fn parse(trees: &[Vec<Item>], relation_id: u32) -> Result<BlockProperties, P
         last_loaded_ns: nanoseconds(&attributes, BLOCK_LAST_LOADED),
         title: texts(&attributes, AS_OBJECT_ES_TITLE),
         comment: texts(&attributes, AS_OBJECT_ES_COMMENT),
-        author: get(&header, "Author"),
-        family: get(&header, "Family"),
-        user_defined_id: get(&header, "Name"),
-        version: get(&header, "Version"),
-        block_type,
+        title_raw: raw_texts(&attributes, AS_OBJECT_ES_TITLE),
+        comment_raw: raw_texts(&attributes, AS_OBJECT_ES_COMMENT),
+        block_type: BlockType::of_class(class_id),
         type_info_rid,
         ..BlockProperties::default()
     };
-    if block_type == Some(BlockType::Db) {
+    apply_ident_es(&mut properties, ident_text.as_deref());
+    Ok(properties)
+}
+
+/// Fills in what a block's decompressed IdentES document says: the header's author,
+/// family, name and version and, for a data block, its kind and the block it is typed
+/// with. A document that is not well-formed XML counts as none (s7commplus
+/// `parse_block_properties`). `properties` must already hold the block type, number and
+/// type info.
+pub fn apply_ident_es(properties: &mut BlockProperties, ident_text: Option<&str>) {
+    let document = ident_text.and_then(|text| roxmltree::Document::parse(text).ok());
+    let header = element_attributes(document.as_ref(), "HeaderData");
+    properties.author = get(&header, "Author");
+    properties.family = get(&header, "Family");
+    properties.user_defined_id = get(&header, "Name");
+    properties.version = get(&header, "Version");
+    if properties.block_type == Some(BlockType::Db) {
         let datablock = element_attributes(document.as_ref(), "DatablockType");
         properties.datablock_type = get(&datablock, "type");
-        let kind = datablock_kind(&datablock, type_info_rid, number);
+        let kind = datablock_kind(&datablock, properties.type_info_rid, properties.number);
         if matches!(kind, DataBlockKind::Instance | DataBlockKind::Udt) {
             properties.db_type_name = get(&datablock, "ofname");
             properties.db_type_number = get(&datablock, "ofnumber").and_then(|n| n.parse().ok());
         }
         properties.db_kind = Some(kind);
     }
-    Ok(properties)
 }
 
 #[cfg(test)]

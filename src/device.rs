@@ -262,9 +262,18 @@ pub fn add_identification_reply(
             });
         }
     };
+    add_identification_record(into, key, &record)
+}
+
+/// Adds one I&M record (the BLOB of an [`identification_reads`] reply) to `into`.
+pub fn add_identification_record(
+    into: &mut PlcIdentification,
+    key: u32,
+    record: &[u8],
+) -> Result<(), DecodeError> {
     match key {
         IM0_DATA => {
-            check_record(&record, 0x20, HEADER + 54)?;
+            check_record(record, 0x20, HEADER + 54)?;
             let prefix = record[HEADER + 40];
             if !b"VRPUT".contains(&prefix) {
                 return Err(DecodeError::Invalid {
@@ -272,8 +281,8 @@ pub fn add_identification_reply(
                     what: "unknown firmware revision prefix",
                 });
             }
-            into.order_number = Some(text(&record, HEADER + 2, 20));
-            into.serial_number = Some(text(&record, HEADER + 22, 16));
+            into.order_number = Some(text(record, HEADER + 2, 20));
+            into.serial_number = Some(text(record, HEADER + 22, 16));
             into.hardware_revision = Some(u16::from_be_bytes([
                 record[HEADER + 38],
                 record[HEADER + 39],
@@ -287,17 +296,17 @@ pub fn add_identification_reply(
             ));
         }
         IM1_DATA => {
-            check_record(&record, 0x21, HEADER + 54)?;
-            into.plant_designation = Some(text(&record, HEADER, 32));
-            into.location = Some(text(&record, HEADER + 32, 22));
+            check_record(record, 0x21, HEADER + 54)?;
+            into.plant_designation = Some(text(record, HEADER, 32));
+            into.location = Some(text(record, HEADER + 32, 22));
         }
         IM2_DATA => {
-            check_record(&record, 0x22, HEADER + 16)?;
-            into.installation_date = Some(text(&record, HEADER, 16));
+            check_record(record, 0x22, HEADER + 16)?;
+            into.installation_date = Some(text(record, HEADER, 16));
         }
         IM3_DATA => {
-            check_record(&record, 0x23, HEADER + 54)?;
-            into.additional_information = Some(text(&record, HEADER, 54));
+            check_record(record, 0x23, HEADER + 54)?;
+            into.additional_information = Some(text(record, HEADER, 54));
         }
         _ => {}
     }

@@ -734,15 +734,22 @@ def session_checks(
                 if oms is None
                 else f"oms {oms[0]} {'-' if oms[1] is None else oms[1]}",
                 f"secured {str(client.secured_session).lower()}",
-                # The emulator sends ServerSession.Roles (305) = 1 without a Role (299);
-                # the Python client keeps the roles only alongside a role, so it says None.
-                f"roles {'1' if roles is None else roles}",
+                # The emulator sends its per-connection session number as
+                # ServerSession.Roles (305), so only its presence can be compared.
+                "roles ?" if roles is None else "roles",
                 "auto-reconnect true",
             ]
         finally:
             client.disconnect()
+        lines = rust.stdout.splitlines()
+        lines = [
+            line.split(" ")[0]
+            if line.startswith("roles ") and line[6:].isdigit()
+            else line
+            for line in lines
+        ]
         expect(
-            rust.returncode == 0 and rust.stdout.splitlines() == expected,
+            rust.returncode == 0 and lines == expected,
             f"{label}: session-info matches Python: {rust.stdout!r} {expected} {rust.stderr!r}",
         )
 

@@ -616,8 +616,17 @@ fn walk(
         let bits = vte.bit_offset_flags();
         let attribute_bit = (flags & 0x07) as u8;
         if node.softdatatype == sdt::BOOL {
-            info.opt_bitoffset = attribute_bit;
-            info.nonopt_bitoffset = if bits & 0x08 != 0 {
+            // A top-level member (POffsetInfoType 8) keeps both bits in the
+            // BitoffsetinfoFlags, standard in bits 4..6 and optimized in bits 0..2 (an
+            // S7-1500, FW V2.9; s7commplus-python #310); a struct member keeps its bit in
+            // the AttributeFlags.
+            let top_level = flags >> 12 == 8;
+            info.opt_bitoffset = if top_level {
+                bits & 0x07
+            } else {
+                attribute_bit
+            };
+            info.nonopt_bitoffset = if top_level || bits & 0x08 != 0 {
                 (bits & 0x70) >> 4
             } else {
                 attribute_bit

@@ -143,6 +143,15 @@ impl AesGcm24 {
     }
 }
 
+/// HarpoS7's AES-GCM of `plaintext` under a 16-byte key and a 16-byte IV: the sealed
+/// bytes and the tag. For conformance checks (the corpus's `gcm24` kind).
+#[doc(hidden)]
+pub fn gcm24_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> (Vec<u8>, [u8; 16]) {
+    let mut gcm = AesGcm24::new(key, iv);
+    let sealed = gcm.encrypt(plaintext);
+    (sealed, gcm.tag())
+}
+
 /// SHA-256 of the first 24 key bytes and `01 02 .. 0F 00`, cut to the 16-byte AES key
 /// that seals the challenge.
 pub fn derive_challenge_encryption_key(key: &[u8]) -> [u8; 16] {

@@ -302,38 +302,174 @@ fn blob_of(value: &crate::pvalue::PValue) -> Option<(u32, Vec<u8>)> {
     }
 }
 
+/// The state attribute of an alarm object: Coming when the object has one, else Going;
+/// a NULL value, or neither, is no state (s7commplus `_alarm_from_object`).
+fn state_of(object: &Object) -> (Option<&crate::tree::Attr>, AlarmState) {
+    use crate::tree::{Attr, Value};
+    let (attr, state) = match object.attribute(alarm_ids::COMING) {
+        Some(a) => (Some(a), AlarmState::Coming),
+        None => (object.attribute(alarm_ids::GOING), AlarmState::Going),
+    };
+    match attr {
+        None | Some(Attr::Value(Value::Scalar(crate::pvalue::PValue::Null))) => {
+            (None, AlarmState::Unknown)
+        }
+        Some(a) => (Some(a), state),
+    }
+}
+
+/// The value of the last member `key` of a struct attribute.
+fn member(members: &[(u32, crate::tree::Attr)], key: u32) -> Option<&crate::tree::Attr> {
+    members
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, a)| a)
+}
+
+/// A language and its texts by text id.
+type LanguageTexts = (u32, Vec<(u32, Vec<u8>)>);
+
+/// The BLOB texts of an alarm, keyed by `language << 16 | text id` in a sparse array or a
+/// struct: per language (in the order the languages first appear) its texts by id, a key
+/// sent twice keeping its first place and its last value, as Python's `dict` does.
+fn text_entries(object: &Object) -> Vec<LanguageTexts> {
+    use crate::tree::{Attr, Value};
+    let entries: Vec<(u32, Option<&crate::pvalue::PValue>)> =
+        match object.attribute(alarm_ids::TEXTS) {
+            Some(Attr::Value(Value::Sparse { entries, .. })) => {
+                entries.iter().map(|(k, v)| (*k, Some(v))).collect()
+            }
+            Some(Attr::Struct(_, members)) => members
+                .iter()
+                .map(|(k, v)| (*k, v.value().and_then(Value::scalar)))
+                .collect(),
+            _ => Vec::new(),
+        };
+    let mut unique: Vec<(u32, Option<&crate::pvalue::PValue>)> = Vec::new();
+    for (key, value) in entries {
+        match unique.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = value,
+            None => unique.push((key, value)),
+        }
+    }
+    let mut languages: Vec<LanguageTexts> = Vec::new();
+    for (key, value) in unique {
+        let Some((_, data)) = value.and_then(blob_of) else {
+            continue;
+        };
+        let (language, text_id) = (key >> 16, key & 0xffff);
+        match languages.iter_mut().find(|(l, _)| *l == language) {
+            Some((_, texts)) => texts.push((text_id, data)),
+            None => languages.push((language, alloc::vec![(text_id, data)])),
+        }
+    }
+    languages
+}
+
+/// An alarm object as s7commplus `_alarm_from_object` reads it, with the name and the
+/// texts as the bytes the PLC sent and the integers unconverted (s7commplus-lean
+/// `alarmRecord`): `None` when one of the five integer fields is not an integer, which
+/// `int()` refuses. `name` is `None` when attribute 233 holds a value that is not a
+/// string.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlarmRecord {
+    pub cpu_alarm_id: i128,
+    pub all_states_info: i128,
+    pub domain: i128,
+    pub message_type: i128,
+    pub sequence_counter: i128,
+    pub name: Option<Vec<u8>>,
+    pub state: AlarmState,
+    pub timestamp: Option<i128>,
+    pub acknowledge_timestamp: Option<i128>,
+    pub hmi_info: Vec<u8>,
+    pub associated_values: Vec<Vec<u8>>,
+    /// Per language, in the order they first appear: texts 1 (info) to 11, each empty
+    /// when absent.
+    pub texts: Vec<(u32, Vec<Vec<u8>>)>,
+}
+
+/// See [`AlarmRecord`].
+pub fn alarm_record(object: &Object) -> Option<AlarmRecord> {
+    use crate::pvalue::PValue;
+    use crate::tree::{Attr, Value};
+    let int = |value: &Value| value.scalar().and_then(PValue::as_i128);
+    let field = |id: u32| match object.attribute(id) {
+        None => Some(0),
+        Some(Attr::Value(value)) => int(value),
+        Some(Attr::Struct(..)) => None,
+    };
+    let (state_attr, state) = state_of(object);
+    let members: &[(u32, Attr)] = match state_attr {
+        Some(Attr::Struct(_, members)) => members,
+        _ => &[],
+    };
+    let member_int = |key: u32| member(members, key).and_then(Attr::value).and_then(int);
+    let associated_values = match member(members, alarm_ids::STATE_ASSOCIATED_VALUES) {
+        Some(Attr::Value(Value::BlobArray(values))) => {
+            values.iter().filter_map(blob_of).map(|(_, d)| d).collect()
+        }
+        _ => Vec::new(),
+    };
+    let name = match object.attribute(crate::message::ids::OBJECT_VARIABLE_TYPE_NAME) {
+        None => Some(Vec::new()),
+        Some(Attr::Value(Value::Scalar(PValue::WString(text)))) => Some(text.clone()),
+        Some(_) => None,
+    };
+    Some(AlarmRecord {
+        cpu_alarm_id: field(attr::CPU_ALARM_ID)?,
+        all_states_info: field(attr::ALL_STATES_INFO)?,
+        domain: field(attr::ALARM_DOMAIN)?,
+        message_type: field(attr::MESSAGE_TYPE)?,
+        sequence_counter: field(attr::SEQUENCE_COUNTER)?,
+        name,
+        state,
+        timestamp: member_int(alarm_ids::STATE_TIMESTAMP),
+        acknowledge_timestamp: member_int(alarm_ids::STATE_ACK_TIMESTAMP),
+        hmi_info: object
+            .scalar(alarm_ids::HMI_INFO)
+            .and_then(blob_of)
+            .map(|(_, d)| d)
+            .unwrap_or_default(),
+        associated_values,
+        texts: text_entries(object)
+            .into_iter()
+            .map(|(language, texts)| {
+                let text = |id: u32| {
+                    texts
+                        .iter()
+                        .find(|(i, _)| *i == id)
+                        .map_or_else(Vec::new, |(_, t)| t.clone())
+                };
+                (language, (1..12).map(text).collect())
+            })
+            .collect(),
+    })
+}
+
 impl Alarm {
     /// Builds an alarm from its object; `languages` keeps only those texts.
     pub fn from_object(object: &Object, languages: Option<&[u32]>) -> Alarm {
         use crate::tree::{Attr, Value};
-        let (state_attr, state) = match object.attribute(alarm_ids::COMING) {
-            Some(a) => (Some(a), AlarmState::Coming),
-            None => match object.attribute(alarm_ids::GOING) {
-                Some(a) => (Some(a), AlarmState::Going),
-                None => (None, AlarmState::Unknown),
-            },
-        };
+        let (state_attr, state) = state_of(object);
         let mut timestamp = None;
         let mut acknowledge_timestamp = None;
         let mut associated_values = Vec::new();
         if let Some(Attr::Struct(_, members)) = state_attr {
-            for (id, member) in members {
-                let Attr::Value(value) = member else { continue };
-                match *id {
-                    alarm_ids::STATE_TIMESTAMP => {
-                        timestamp = value.scalar().and_then(|v| v.as_i128()).map(|v| v as u64)
-                    }
-                    alarm_ids::STATE_ACK_TIMESTAMP => {
-                        acknowledge_timestamp =
-                            value.scalar().and_then(|v| v.as_i128()).map(|v| v as u64)
-                    }
-                    alarm_ids::STATE_ASSOCIATED_VALUES => {
-                        if let Value::BlobArray(values) = value {
-                            associated_values = values.iter().filter_map(blob_of).collect();
-                        }
-                    }
-                    _ => {}
-                }
+            let int = |key| {
+                member(members, key)
+                    .and_then(Attr::value)
+                    .and_then(Value::scalar)
+                    .and_then(|v| v.as_i128())
+                    .map(|v| v as u64)
+            };
+            timestamp = int(alarm_ids::STATE_TIMESTAMP);
+            acknowledge_timestamp = int(alarm_ids::STATE_ACK_TIMESTAMP);
+            if let Some(Attr::Value(Value::BlobArray(values))) =
+                member(members, alarm_ids::STATE_ASSOCIATED_VALUES)
+            {
+                associated_values = values.iter().filter_map(blob_of).collect();
             }
         }
         let hmi_info = object
@@ -347,32 +483,23 @@ impl Alarm {
             }
             _ => String::new(),
         };
-        let mut texts =
-            alloc::collections::BTreeMap::<u32, alloc::collections::BTreeMap<u32, String>>::new();
-        if let Some(Value::Sparse { entries, .. }) =
-            object.attribute(alarm_ids::TEXTS).and_then(|a| a.value())
-        {
-            for (key, value) in entries {
-                let Some((_, data)) = blob_of(value) else {
-                    continue;
-                };
-                let (language, text_id) = (key >> 16, key & 0xffff);
-                if languages.is_some_and(|l| !l.contains(&language)) {
-                    continue;
-                }
-                let text = interpolate(&String::from_utf8_lossy(&data), &associated_values);
-                texts.entry(language).or_default().insert(text_id, text);
-            }
-        }
-        let texts = texts
+        let texts = text_entries(object)
             .into_iter()
-            .map(|(language, mut by_id)| {
-                let mut take = |id: u32| by_id.remove(&id).unwrap_or_default();
+            .filter(|(language, _)| languages.is_none_or(|l| l.contains(language)))
+            .map(|(language, by_id)| {
+                let take = |id: u32| {
+                    by_id
+                        .iter()
+                        .find(|(i, _)| *i == id)
+                        .map_or_else(String::new, |(_, data)| {
+                            interpolate(&String::from_utf8_lossy(data), &associated_values)
+                        })
+                };
                 let text = AlarmText {
                     language_id: language,
                     info_text: take(1),
                     alarm_text: take(2),
-                    additional_texts: (3..12).map(&mut take).collect(),
+                    additional_texts: (3..12).map(take).collect(),
                 };
                 (language, text)
             })

@@ -1,1 +1,1 @@
-u32,u64,i32,i64,pvalue,challenge,level,mode,vartypes,varnames,notification,alarm
+u32,u64,i32,i64,pvalue,challenge,level,mode,sessioninfo,createobj,vartypes,varnames,notification,reflist,alarm,alarmrecords,inflate,xml,linecomments,interface,idpath,tagxml,resolve,commentobjects,identes,programobjects,explorexml,gcm24,plcsimblob,plcsimlegit,plcsimecho,presets,cpustate,varreply,clock,im0,im1,im2,im3,blockprops,readreply,writereply,reassemble,incoming

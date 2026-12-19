@@ -170,7 +170,8 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
     let mut data = Vec::new();
     let mut fragments = Vec::new();
     let mut version = None;
-    for _ in 0..MAX_FRAGMENTS {
+    let mut events = 0;
+    for _ in 0..MAX_FRAGMENTS + MAX_SYSTEM_EVENTS {
         if stream.len() < offset + 4 {
             return Ok(Assembled::Incomplete);
         }
@@ -181,6 +182,28 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
             });
         }
         let v = stream[offset + 1];
+        if v == version::SYSTEM_EVENT && version.is_some_and(|first| first != v) {
+            // A SystemEvent between the fragments of a response: passed over when it is
+            // skippable, with its own trailer if one follows (s7commplus `_reassemble`).
+            let length = usize::from(u16::from_be_bytes([stream[offset + 2], stream[offset + 3]]));
+            let end = offset + 4 + length;
+            if stream.len() < end + 4 {
+                return Ok(Assembled::Incomplete);
+            }
+            events += 1;
+            if !system_event_skippable(&stream[offset + 4..end]) || events > MAX_SYSTEM_EVENTS {
+                return Err(DecodeError::Invalid {
+                    offset,
+                    what: "a SystemEvent between fragments may carry an error",
+                });
+            }
+            offset = if stream[end..end + 4] == [PROTOCOL_ID, v, 0, 0] {
+                end + 4
+            } else {
+                end
+            };
+            continue;
+        }
         match version {
             None => {
                 if !matches!(
@@ -204,6 +227,19 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
         }
         let length = usize::from(u16::from_be_bytes([stream[offset + 2], stream[offset + 3]]));
         let end = offset + 4 + length;
+        if version == Some(v) && v == version::SYSTEM_EVENT && offset == 0 {
+            // A SystemEvent is one frame, with or without its own trailer.
+            if stream.len() < end + 4 {
+                return Ok(Assembled::Incomplete);
+            }
+            let trailer = stream[end..end + 4] == [PROTOCOL_ID, v, 0, 0];
+            return Ok(Assembled::Complete {
+                version: v,
+                data: stream[offset + 4..end].to_vec(),
+                fragments: alloc::vec![length],
+                consumed: if trailer { end + 4 } else { end },
+            });
+        }
         if stream.len() < end + 4 {
             return Ok(Assembled::Incomplete);
         }
@@ -229,6 +265,143 @@ pub fn assemble(stream: &[u8]) -> Result<Assembled, DecodeError> {
         offset,
         what: "too many fragments",
     })
+}
+
+/// Whether a SystemEvent payload may be passed over while a reply is awaited: one of 16
+/// to 19 bytes, or one with no Struct after its 16 fixed bytes (an informational message
+/// such as LOGOUT). Any other may carry an error (s7commplus
+/// `_system_event_return_value`, s7commplus-lean `systemEventSkippable`).
+pub fn system_event_skippable(payload: &[u8]) -> bool {
+    payload.len() >= 16 && (payload.len() < 20 || payload[16..20] != [0, 0, 0, 0x17])
+}
+
+/// The most skippable SystemEvents one response may carry, as in s7commplus.
+pub const MAX_SYSTEM_EVENTS: usize = 16;
+
+/// Drops the skippable SystemEvents (each with its own trailer `72 fe 00 00`, if one
+/// follows) before and between the fragments of a received response; the first frame
+/// that is no fragment ends the walk and is kept with what follows. A SystemEvent that
+/// may carry an error is refused (s7commplus-lean `dropSystemEvents`).
+pub fn drop_system_events(buffer: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut kept = Vec::with_capacity(buffer.len());
+    let mut rest = buffer;
+    for _ in 0..MAX_FRAGMENTS + MAX_SYSTEM_EVENTS + 1 {
+        let [b0, b1, b2, b3, ..] = *rest else {
+            kept.extend_from_slice(rest);
+            return Ok(kept);
+        };
+        let length = usize::from(u16::from_be_bytes([b2, b3]));
+        if b0 == PROTOCOL_ID && b1 == version::SYSTEM_EVENT {
+            let payload = rest.get(4..4 + length).ok_or(DecodeError::Truncated)?;
+            if !system_event_skippable(payload) {
+                return Err(DecodeError::Invalid {
+                    offset: buffer.len() - rest.len(),
+                    what: "a SystemEvent between fragments may carry an error",
+                });
+            }
+            rest = &rest[4 + length..];
+            if rest.starts_with(&[PROTOCOL_ID, version::SYSTEM_EVENT, 0, 0]) {
+                rest = &rest[4..];
+            }
+        } else if length == 0 || rest.len() < 4 + length {
+            kept.extend_from_slice(rest);
+            return Ok(kept);
+        } else {
+            kept.extend_from_slice(&rest[..4 + length]);
+            rest = &rest[4 + length..];
+        }
+    }
+    Err(DecodeError::Invalid {
+        offset: buffer.len() - rest.len(),
+        what: "too many fragments and SystemEvents",
+    })
+}
+
+/// Reassembles one whole received message, which must take all of `message`: the
+/// skippable SystemEvents in it dropped, its version and its fragments' data joined
+/// (s7commplus-lean `reassemble` after `dropSystemEvents`).
+pub fn reassemble(message: &[u8]) -> Result<(u8, Vec<u8>), DecodeError> {
+    let kept = drop_system_events(message)?;
+    match assemble(&kept)? {
+        Assembled::Complete {
+            version,
+            data,
+            consumed,
+            ..
+        } if consumed == kept.len() => Ok((version, data)),
+        Assembled::Complete { consumed, .. } => Err(DecodeError::Invalid {
+            offset: consumed,
+            what: "bytes after the message",
+        }),
+        Assembled::Incomplete => Err(DecodeError::Truncated),
+    }
+}
+
+/// What to do with a message that arrives while the client waits for a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incoming {
+    /// The reply (or a message too short for a response header, which its check refuses).
+    Reply,
+    /// A reply to an earlier request, to skip.
+    Stale,
+    /// A subscription or alarm notification, to queue.
+    Notification,
+}
+
+/// The application data of an unsealed frame's first fragment: the data after its
+/// header, and after the integrity digest of a V3 frame (s7commplus-lean `incomingMessage`).
+pub fn incoming_message(frame: &[u8]) -> Result<&[u8], DecodeError> {
+    let [PROTOCOL_ID, frame_version, b2, b3, ..] = *frame else {
+        return Err(DecodeError::Invalid {
+            offset: 0,
+            what: "not an S7CommPlus frame",
+        });
+    };
+    let length = usize::from(u16::from_be_bytes([b2, b3]));
+    let data = &frame[4..frame.len().min(4 + length)];
+    v3_application_data(frame_version, data)
+}
+
+/// The application data of a message: after the integrity digest when it is a V3 one
+/// that no SessionKey opened.
+pub fn v3_application_data(frame_version: u8, data: &[u8]) -> Result<&[u8], DecodeError> {
+    if frame_version != version::V3 || data.is_empty() {
+        return Ok(data);
+    }
+    let skip = 1 + usize::from(data[0]);
+    if data.len() <= skip {
+        return Err(DecodeError::Invalid {
+            offset: 0,
+            what: "truncated V3 integrity envelope",
+        });
+    }
+    Ok(&data[skip..])
+}
+
+/// Sorts a message that arrives while the client waits for the reply with sequence
+/// number `expected`: a notification, a reply to one of the 32767 requests before it, or
+/// the reply; any other opcode is an error (s7commplus `_sort_incoming`, s7commplus-lean
+/// `sortIncoming`).
+pub fn sort_incoming(message: &[u8], expected: u16) -> Result<Incoming, DecodeError> {
+    if message.len() < 10 {
+        return Ok(Incoming::Reply);
+    }
+    match message[0] {
+        opcode::NOTIFICATION => Ok(Incoming::Notification),
+        opcode::RESPONSE | opcode::RESPONSE2 => {
+            let sequence = u16::from_be_bytes([message[7], message[8]]);
+            let distance = expected.wrapping_sub(sequence);
+            Ok(if distance != 0 && distance < 0x8000 {
+                Incoming::Stale
+            } else {
+                Incoming::Reply
+            })
+        }
+        _ => Err(DecodeError::Invalid {
+            offset: 0,
+            what: "unexpected opcode while waiting for a reply",
+        }),
+    }
 }
 
 /// How the KeyQualifier of an object qualifier is written: a fixed word (V1 sessions)
@@ -395,6 +568,22 @@ pub fn decode_read_reply(payload: &[u8]) -> Result<ReadReply, DecodeError> {
 }
 
 impl ReadReply {
+    /// Whether the PLC refused the request as a whole: a non-zero return value and no
+    /// item errors (s7commplus-lean `ReadReply.refused`).
+    pub fn refused(&self) -> bool {
+        self.return_value != 0 && self.errors.is_empty()
+    }
+
+    /// One result per requested item: every item fails with the return value when the
+    /// request was [refused](Self::refused) as a whole, else as [`results`](Self::results)
+    /// (s7commplus-lean `ReadReply.itemResults`).
+    pub fn item_results(&self, count: usize) -> Result<Vec<Result<Value, u64>>, DecodeError> {
+        if self.refused() {
+            return Ok(alloc::vec![Err(self.return_value); count]);
+        }
+        self.results(count)
+    }
+
     /// One result per requested item, in order: its value or its PLC error. A NULL
     /// value next to an error counts as that error. A reply that names an item twice,
     /// outside the request, or leaves one unanswered is refused.
@@ -451,6 +640,44 @@ pub fn decode_write_reply(payload: &[u8]) -> Result<WriteReply, DecodeError> {
         return_value,
         errors,
     })
+}
+
+/// SERVICE_EXECUTED_WITH_PARTIAL_ERROR: source byte 0 and code 19 (s7commplus
+/// `ReturnValue.from_int`).
+fn partial_error(return_value: u64) -> bool {
+    (return_value >> 32) & 0xff == 0 && return_value & 0xffff == 19
+}
+
+impl WriteReply {
+    /// Whether the reply answers item by item: a zero return value, or a partial error
+    /// that lists items. Any other reply refuses the request as a whole (s7commplus
+    /// `_write_errors_or_refusal`, s7commplus-lean `WriteReply.perItem`).
+    pub fn per_item(&self) -> bool {
+        self.return_value == 0 || (partial_error(self.return_value) && !self.errors.is_empty())
+    }
+
+    /// The PLC error of each of `count` written items, `None` for one it accepted; every
+    /// item fails with the return value when the request was refused as a whole. A list
+    /// that names an item twice or outside the request is refused (s7commplus-lean
+    /// `WriteReply.itemErrors`).
+    pub fn item_errors(&self, count: usize) -> Result<Vec<Option<u64>>, DecodeError> {
+        if !self.per_item() {
+            return Ok(alloc::vec![Some(self.return_value); count]);
+        }
+        let mut errors = alloc::vec![None; count];
+        for (item, error) in &self.errors {
+            let slot = (*item as usize)
+                .checked_sub(1)
+                .and_then(|index| errors.get_mut(index))
+                .filter(|slot| slot.is_none())
+                .ok_or(DecodeError::Invalid {
+                    offset: 0,
+                    what: "write reply names an item twice or outside the request",
+                })?;
+            *slot = Some(*error);
+        }
+        Ok(errors)
+    }
 }
 
 /// The leading return value of a reply payload.
@@ -783,5 +1010,42 @@ mod tests {
         assert_eq!(*version.last().unwrap(), 0x00);
         let stripped = strip_paom_string(&version);
         assert!(stripped.len() < version.len());
+    }
+
+    #[test]
+    fn short_system_events_are_skipped() {
+        assert!(system_event_skippable(&[0; 17]));
+        assert!(system_event_skippable(&[0; 19]));
+        let mut struct_event = alloc::vec![0; 20];
+        struct_event[19] = 0x17;
+        assert!(!system_event_skippable(&struct_event));
+    }
+
+    #[test]
+    fn system_events_between_fragments_are_dropped() {
+        let mut stream = alloc::vec![0x72, 1, 0, 2, 0xaa, 0xbb];
+        stream.extend_from_slice(&[0x72, 0xfe, 0, 16]);
+        stream.extend_from_slice(&[0; 16]);
+        stream.extend_from_slice(&[0x72, 1, 0, 1, 0xcc, 0x72, 1, 0, 0]);
+        match assemble(&stream) {
+            Ok(Assembled::Complete { version, data, .. }) => {
+                assert_eq!((version, data), (1, alloc::vec![0xaa, 0xbb, 0xcc]));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_read_fails_every_item() {
+        let reply = ReadReply {
+            return_value: 0x8104,
+            values: alloc::vec![],
+            errors: alloc::vec![],
+        };
+        assert!(reply.refused());
+        assert_eq!(
+            reply.item_results(2),
+            Ok(alloc::vec![Err(0x8104), Err(0x8104)])
+        );
     }
 }

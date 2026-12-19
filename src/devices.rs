@@ -138,7 +138,11 @@ pub struct DeviceInfo {
 /// Splits a PAOM device string `<series>;<order number>;<firmware>` (fields may be
 /// padded with spaces); `None` without three fields or an order number.
 pub fn parse_device_string(device_string: &str) -> Option<DeviceInfo> {
-    let fields: alloc::vec::Vec<&str> = device_string.split(';').map(str::trim).collect();
+    // Trimmed as Python's `str.strip` does, which also takes the separators 0x1C..0x1F.
+    let fields: alloc::vec::Vec<&str> = device_string
+        .split(';')
+        .map(|f| f.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)))
+        .collect();
     if fields.len() < 3 || fields[1].is_empty() {
         return None;
     }
@@ -218,5 +222,12 @@ mod tests {
     #[test]
     fn table_is_sorted_for_the_binary_search() {
         assert!(DEVICE_NAMES.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn fields_are_stripped_like_python_str_strip() {
+        let info = parse_device_string("\x1c1;6ES7 515-2AM01-0AB0\x1f;V2.9 ").unwrap();
+        assert_eq!(info.order_number, "6ES7 515-2AM01-0AB0");
+        assert_eq!(info.firmware, "V2.9");
     }
 }

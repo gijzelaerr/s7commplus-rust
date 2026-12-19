@@ -13,7 +13,9 @@ use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
 use crate::error::{Error, Result};
 use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
-use crate::message::{self, Assembled, ItemAddress, QualifierForm, function, ids, version};
+use crate::message::{
+    self, Assembled, Incoming, ItemAddress, QualifierForm, function, ids, version,
+};
 use crate::program::{self, BlockType, ProgramObject};
 use crate::pvalue::{PValue, datatype};
 use crate::session_key::plcsim::{PlcsimDraws, PlcsimLegitimationDraws};
@@ -281,13 +283,6 @@ fn flags_34(function: u16) -> bool {
     )
 }
 
-/// Whether a SystemEvent payload may be passed over while a reply is awaited: one of 16
-/// bytes, or one without a Struct after its 16 fixed bytes (an informational message).
-fn system_event_skippable(payload: &[u8]) -> bool {
-    payload.len() == 16 || (payload.len() >= 20 && payload[16..20] != [0, 0, 0, 0x17])
-}
-
-const MAX_SYSTEM_EVENTS: usize = 16;
 const MAX_STALE_REPLIES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -987,7 +982,7 @@ impl Client {
     ) -> Result<Option<Vec<u8>>> {
         if frame_version == version::SYSTEM_EVENT {
             *events += 1;
-            if !system_event_skippable(&data) || *events > MAX_SYSTEM_EVENTS {
+            if !message::system_event_skippable(&data) || *events > message::MAX_SYSTEM_EVENTS {
                 self.connected = false;
                 return Err(Error::Protocol(format!(
                     "the PLC sent a SystemEvent: {}",
@@ -996,13 +991,10 @@ impl Client {
             }
             return Ok(None);
         }
-        if frame_version == version::V3 && self.session_key.is_none() && !data.is_empty() {
+        if frame_version == version::V3 && self.session_key.is_none() {
             // Without a SessionKey nothing verifies the V3 envelope, but the
             // application data starts after it.
-            let skip = 1 + usize::from(data[0]);
-            if data.len() <= skip {
-                return Err(Error::Protocol("truncated V3 integrity envelope".into()));
-            }
+            let skip = data.len() - message::v3_application_data(frame_version, &data)?.len();
             data.drain(..skip);
         }
         Ok(Some(data))
@@ -1019,24 +1011,26 @@ impl Client {
             let Some(data) = self.application_data(frame_version, data, &mut events)? else {
                 continue;
             };
+            match message::sort_incoming(&data, sequence)? {
+                Incoming::Notification => {
+                    if self.notifications.len() < 256 {
+                        self.notifications.push_back(data);
+                    }
+                    continue;
+                }
+                Incoming::Stale => {
+                    stale += 1;
+                    if stale > MAX_STALE_REPLIES {
+                        return Err(Error::Protocol("too many stale replies".into()));
+                    }
+                    continue;
+                }
+                Incoming::Reply => {}
+            }
             if data.len() < 10 {
                 return Err(Error::Protocol("reply too short".into()));
             }
-            if data[0] == message::opcode::NOTIFICATION {
-                if self.notifications.len() < 256 {
-                    self.notifications.push_back(data);
-                }
-                continue;
-            }
             let (header, _) = message::split_response(&data)?;
-            let distance = sequence.wrapping_sub(header.sequence);
-            if distance != 0 && distance < 0x8000 {
-                stale += 1;
-                if stale > MAX_STALE_REPLIES {
-                    return Err(Error::Protocol("too many stale replies".into()));
-                }
-                continue;
-            }
             if header.sequence != sequence {
                 return Err(Error::Protocol(format!(
                     "reply sequence {} does not answer request {}",
@@ -1382,7 +1376,7 @@ impl Client {
                     4,
                 )?;
                 let reply = message::decode_read_reply(&reply)?;
-                results.extend(reply.results(chunk.len())?);
+                results.extend(reply.item_results(chunk.len())?);
             }
             Ok(results)
         })
@@ -1404,23 +1398,17 @@ impl Client {
             let chunk = &items[start..end];
             let reply = self.request(function::SET_MULTI_VARIABLES, &build(chunk), 4)?;
             let reply = message::decode_write_reply(&reply)?;
-            let mut chunk_results = vec![Ok(()); chunk.len()];
-            for (n, code) in reply.errors {
-                match chunk_results.get_mut((n as usize).wrapping_sub(1)) {
-                    Some(slot) => *slot = Err(code),
-                    None => {
-                        return Err(Error::Protocol(format!(
-                            "write reply names item {n} outside the request"
-                        )));
-                    }
-                }
-            }
-            if reply.return_value != 0 && chunk_results.iter().all(|r| r.is_ok()) {
+            if !reply.per_item() {
                 return Err(Error::ReturnValue {
                     what: "write",
                     value: reply.return_value,
                 });
             }
+            let chunk_results: Vec<_> = reply
+                .item_errors(chunk.len())?
+                .into_iter()
+                .map(|error| error.map_or(Ok(()), Err))
+                .collect();
             results.extend(chunk_results);
         }
         Ok(results)

@@ -125,6 +125,7 @@ pub mod device;
 pub mod devices;
 #[cfg(feature = "std")]
 pub mod error;
+pub mod inflate;
 #[cfg(feature = "std")]
 pub mod keyed;
 pub mod legitimation;

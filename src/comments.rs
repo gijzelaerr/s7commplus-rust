@@ -860,7 +860,23 @@ struct BlockComments {
 fn parse_comments(streams: &[PresetStream], kind: &str, key: &str) -> Result<Entries> {
     let mut comments = Entries::default();
     for stream in streams.iter().filter(|s| s.preset.kind == kind) {
-        let document = parse_xml(&stream.text, kind)?;
+        add_line_comments(&mut comments, &stream.text, kind, key)?;
+    }
+    Ok(comments)
+}
+
+/// The comments of a `LineComm` (`key` `Path`) or `TagLineComm` (`key` `RefID`) document:
+/// each `Comment`'s key with its texts by language, in document order, a key seen again
+/// updating its texts (s7commplus `_parse_comments`).
+pub fn line_comments(text: &str, key: &str) -> Result<Vec<(String, Texts)>> {
+    let mut comments = Entries::default();
+    add_line_comments(&mut comments, text, "LineComm", key)?;
+    Ok(comments.order)
+}
+
+fn add_line_comments(comments: &mut Entries, text: &str, kind: &str, key: &str) -> Result<()> {
+    {
+        let document = parse_xml(text, kind)?;
         for comment in document
             .root_element()
             .descendants()
@@ -889,7 +905,7 @@ fn parse_comments(streams: &[PresetStream], kind: &str, key: &str) -> Result<Ent
             }
         }
     }
-    Ok(comments)
+    Ok(())
 }
 
 impl BlockComments {
@@ -912,6 +928,97 @@ impl BlockComments {
             line_comments: parse_comments(streams, "TagLineComm", "RefID")?,
         })
     }
+}
+
+/// An object [`CommentCollector::add`] takes from an EXPLORE reply: a process area, or a
+/// data block, FB or UDT with a name (s7commplus-lean `Comments.candidates`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub relation_id: u32,
+    pub class_id: u32,
+    pub name: String,
+    /// A process area, whatever its class.
+    pub area: bool,
+    /// A data block, which resolving starts from.
+    pub root: bool,
+    /// The bytes of each of [`ATTRIBUTES`], empty for one the object lacks.
+    pub documents: Vec<Vec<u8>>,
+}
+
+/// The objects [`CommentCollector::add`] takes from the decoded trees of an EXPLORE
+/// reply, level by level as s7commplus walks the tree. An attribute sent twice keeps its
+/// last value.
+pub fn candidates(trees: &[Vec<Item>]) -> Vec<Candidate> {
+    struct Object {
+        depth: usize,
+        rid: u32,
+        class_id: u32,
+        attributes: Vec<(u32, Vec<u8>)>,
+    }
+    let mut objects: Vec<Object> = Vec::new();
+    for items in trees {
+        let mut stack: Vec<usize> = Vec::new();
+        for item in items {
+            match item {
+                Item::ObjectStart {
+                    relation_id,
+                    class_id,
+                    ..
+                } => {
+                    stack.push(objects.len());
+                    objects.push(Object {
+                        depth: stack.len(),
+                        rid: *relation_id,
+                        class_id: *class_id,
+                        attributes: Vec::new(),
+                    });
+                }
+                Item::ObjectEnd => {
+                    stack.pop();
+                }
+                Item::Attribute(id, value) => {
+                    if let Some(&top) = stack.last() {
+                        let attributes = &mut objects[top].attributes;
+                        match attributes.iter_mut().find(|(a, _)| a == id) {
+                            Some(slot) => slot.1 = value.raw_bytes(),
+                            None => attributes.push((*id, value.raw_bytes())),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // breadth first, as s7commplus walks the tree
+    let mut order: Vec<usize> = (0..objects.len()).collect();
+    order.sort_by_key(|i| objects[*i].depth);
+    let mut out = Vec::new();
+    for i in order {
+        let object = &objects[i];
+        let raw = |id: u32| {
+            object
+                .attributes
+                .iter()
+                .find(|(a, _)| *a == id)
+                .map_or_else(Vec::new, |(_, v)| v.clone())
+        };
+        let name = object_name(&raw(ids::OBJECT_VARIABLE_TYPE_NAME));
+        let area = area_name(object.rid).is_some();
+        let block_class = [class::DB, class::FB, UDT_CLASS].contains(&object.class_id);
+        if !area && !(block_class && !name.is_empty()) {
+            continue;
+        }
+        out.push(Candidate {
+            relation_id: object.rid,
+            class_id: object.class_id,
+            name,
+            area,
+            root: object.class_id == class::DB
+                && object.rid & 0xffff_0000 == ids::DB_ACCESS_AREA_BASE,
+            documents: ATTRIBUTES.iter().map(|id| raw(*id)).collect(),
+        });
+    }
+    out
 }
 
 /// Collects the names, interfaces and comments of the blocks and process areas of
@@ -942,91 +1049,41 @@ impl CommentCollector {
     /// Adds the blocks and process areas of the decoded trees of an EXPLORE reply, at
     /// any depth. A block added again with its documents replaces the one before.
     pub fn add(&mut self, trees: &[Vec<Item>]) {
-        // (depth, rid, class, name bytes, document bytes) in document order
-        struct Object {
-            depth: usize,
-            rid: u32,
-            class_id: u32,
-            name: Vec<u8>,
-            documents: Vec<Vec<u8>>,
-        }
-        let mut objects: Vec<Object> = Vec::new();
-        for items in trees {
-            let mut stack: Vec<usize> = Vec::new();
-            for item in items {
-                match item {
-                    Item::ObjectStart {
-                        relation_id,
-                        class_id,
-                        ..
-                    } => {
-                        stack.push(objects.len());
-                        objects.push(Object {
-                            depth: stack.len(),
-                            rid: *relation_id,
-                            class_id: *class_id,
-                            name: Vec::new(),
-                            documents: Vec::new(),
-                        });
-                    }
-                    Item::ObjectEnd => {
-                        stack.pop();
-                    }
-                    Item::Attribute(id, value) => {
-                        if let Some(&top) = stack.last() {
-                            if *id == ids::OBJECT_VARIABLE_TYPE_NAME {
-                                objects[top].name = value.raw_bytes();
-                            }
-                            if ATTRIBUTES.contains(id) {
-                                objects[top].documents.push(value.raw_bytes());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // breadth first, as s7commplus walks the tree
-        let mut order: Vec<usize> = (0..objects.len()).collect();
-        order.sort_by_key(|i| objects[*i].depth);
-        for i in order {
-            let object = &objects[i];
-            let name = object_name(&object.name);
-            let area = area_name(object.rid).is_some();
-            let block_class = [class::DB, class::FB, UDT_CLASS].contains(&object.class_id);
-            if !area && !(block_class && !name.is_empty()) {
-                continue;
-            }
-            if object.class_id == class::DB
-                && object.rid & 0xffff_0000 == ids::DB_ACCESS_AREA_BASE
-                && !self.roots.contains(&name)
-            {
-                self.roots.push(name.clone());
-            }
+        for candidate in candidates(trees) {
             // an S7-1500 puts a version before each stream and its checksum after it
-            let streams: Vec<PresetStream> = object
+            let streams: Vec<PresetStream> = candidate
                 .documents
                 .iter()
                 .flat_map(|d| crate::blob::preset_streams(d))
                 .collect();
-            if streams.is_empty() {
-                continue;
+            self.add_streams(&candidate, &streams);
+        }
+    }
+
+    /// Adds one object [`candidates`] gives, with the decompressed documents of its
+    /// attributes.
+    pub fn add_streams(&mut self, candidate: &Candidate, streams: &[PresetStream]) {
+        if candidate.root && !self.roots.contains(&candidate.name) {
+            self.roots.push(candidate.name.clone());
+        }
+        if streams.is_empty() {
+            return;
+        }
+        let parsed = if candidate.area {
+            BlockComments::for_area(streams)
+        } else {
+            BlockComments::for_block(streams)
+        };
+        let rid = candidate.relation_id;
+        match parsed {
+            Ok(block) if candidate.area => match self.areas.iter_mut().find(|(r, _)| *r == rid) {
+                Some(slot) => slot.1 = block,
+                None => self.areas.push((rid, block)),
+            },
+            Ok(block) => {
+                self.blocks.insert(candidate.name.clone(), block);
             }
-            let parsed = if area {
-                BlockComments::for_area(&streams)
-            } else {
-                BlockComments::for_block(&streams)
-            };
-            match parsed {
-                Ok(block) if area => match self.areas.iter_mut().find(|(r, _)| *r == object.rid) {
-                    Some(slot) => slot.1 = block,
-                    None => self.areas.push((object.rid, block)),
-                },
-                Ok(block) => {
-                    self.blocks.insert(name, block);
-                }
-                Err(e) => self.skipped.push((object.rid, e.to_string())),
-            }
+            Err(e) => self.skipped.push((rid, e.to_string())),
         }
     }
 

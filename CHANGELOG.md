@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Password legitimation picks the new exchange for every S7-1200 G2, not only the order numbers
+  ending in `50-0XB0`: the CPU 1216C/1217C G2 (`51-0XB0`) and every SIPLUS G2 got none at V4.2,
+  so no password was sent. SIPLUS RAIL (`6AG2 ...`) order numbers are read too, and a
+  SINUMERIK ONE (`6FC5 5xx`, `6FC5 317`) counts as an S7-1500, as s7commplus does
+  (gijzelaerr/s7commplus-python#327).
+- The device table holds every CPU of TIA Portal V21.1's catalog (348 entries, was 76).
+
 ## 0.1.0
 
 The first release.

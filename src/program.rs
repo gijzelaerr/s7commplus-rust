@@ -20,6 +20,14 @@ pub const BLOCK_UNLINKED: u32 = 0x9df;
 /// ClassIds of block objects (s7commplus `Ids`).
 pub mod class {
     pub const DB: u32 = 2574;
+    /// A technology object's data block, such as a SpeedAxis (DB 333 of a CPU 1512SP F-1
+    /// PN FW V4.1.6; s7commplus `Ids.TECHNOLOGY_OBJECT_CLASS_RID`).
+    pub const TECHNOLOGY_OBJECT: u32 = 4600;
+
+    /// Whether a ClassId is that of a data block: a DB, or a technology object's DB.
+    pub fn is_datablock(class_id: u32) -> bool {
+        class_id == DB || class_id == TECHNOLOGY_OBJECT
+    }
     pub const FB: u32 = 2578;
     pub const FC: u32 = 2579;
     /// Cyclic-interrupt OB: unverified on a PLC.
@@ -41,7 +49,7 @@ impl BlockType {
     /// The block type of an object class, if it is a block.
     pub fn of_class(class_id: u32) -> Option<BlockType> {
         Some(match class_id {
-            class::DB => BlockType::Db,
+            class::DB | class::TECHNOLOGY_OBJECT => BlockType::Db,
             class::FB => BlockType::Fb,
             class::FC => BlockType::Fc,
             class::CYCLIC_OB | class::PROGRAM_CYCLE_OB => BlockType::Ob,
@@ -130,7 +138,7 @@ pub struct ProgramObject {
 impl ProgramObject {
     /// Whether this is a data block: its class and a RID in the DB area.
     pub fn is_datablock(&self) -> bool {
-        self.class_id == class::DB && self.rid >> 16 == 0x8a0e
+        class::is_datablock(self.class_id) && self.rid >> 16 == 0x8a0e
     }
 
     /// The block number: `block_number`, else for a data block the low 16 bits of its
@@ -261,6 +269,29 @@ pub fn program_objects(trees: &[Vec<Item>]) -> Vec<ProgramObject> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_technology_object_is_a_data_block() {
+        // The SpeedAxis of a CPU 1512SP F-1 PN FW V4.1.6: DB 333, ClassId 4600 (lab, 2026-12-17)
+        let axis = ProgramObject {
+            rid: 0x8a0e_014d,
+            class_id: class::TECHNOLOGY_OBJECT,
+            name: "SpeedAxis_1".into(),
+            language: None,
+            language_code: Some(201),
+            knowhow_protected: false,
+            unlinked: false,
+            block_number: None,
+        };
+        assert!(axis.is_datablock());
+        assert_eq!(axis.number(), Some(333));
+        assert_eq!(axis.block_type(), Some(BlockType::Db));
+        let outside = ProgramObject {
+            rid: 0x0204_0035,
+            ..axis
+        };
+        assert!(!outside.is_datablock());
+    }
 
     #[test]
     fn names_languages_and_numbers() {

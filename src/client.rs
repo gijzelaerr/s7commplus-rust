@@ -1702,7 +1702,7 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
                 ..
             } => {
                 depth += 1;
-                if *class_id == ids::DB_CLASS && current.is_none() {
+                if crate::program::class::is_datablock(*class_id) && current.is_none() {
                     current = Some((depth, *relation_id, String::new(), 0));
                 }
             }
@@ -2795,6 +2795,39 @@ mod names_s7_1500_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_technology_object_is_a_data_block() {
+        // The SpeedAxis of a CPU 1512SP F-1 PN FW V4.1.6: DB 333, ClassId 4600 (lab, 2026-12-17)
+        let start = |relation_id, class_id| Item::ObjectStart {
+            relation_id,
+            class_id,
+            class_flags: 0,
+            attribute_id: 0,
+            attribute_flags: 0,
+        };
+        let items = vec![
+            start(ids::THE_PLC_PROGRAM, 0),
+            start(0x8a0e_014d, crate::program::class::TECHNOLOGY_OBJECT),
+            Item::Attribute(
+                ids::OBJECT_VARIABLE_TYPE_NAME,
+                Value::Scalar(PValue::WString(b"SpeedAxis_1".to_vec())),
+            ),
+            Item::Attribute(ids::BLOCK_NUMBER, Value::Scalar(PValue::UInt(333))),
+            Item::ObjectEnd,
+            Item::ObjectEnd,
+        ];
+        let mut out = Vec::new();
+        collect_datablocks(&items, &mut out);
+        assert_eq!(
+            out,
+            vec![DataBlock {
+                relation_id: 0x8a0e_014d,
+                name: "SpeedAxis_1".into(),
+                number: 333
+            }]
+        );
+    }
 
     fn unhex(text: &str) -> Vec<u8> {
         (0..text.len())

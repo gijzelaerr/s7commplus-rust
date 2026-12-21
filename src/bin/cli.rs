@@ -574,6 +574,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                             DataBlockKind::Global => "global",
                             DataBlockKind::Instance => "instance",
                             DataBlockKind::Udt => "udt",
+                            DataBlockKind::TechnologyObject => "technology_object",
                             DataBlockKind::Unknown => "unknown",
                         }
                         .to_string()

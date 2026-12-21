@@ -54,6 +54,8 @@ pub enum DataBlockKind {
     Instance,
     /// A data block typed with a PLC data type (UDT).
     Udt,
+    /// The data block of a technology object, such as a SpeedAxis.
+    TechnologyObject,
     /// A kind not seen before, or a PLC that did not say.
     Unknown,
 }
@@ -283,6 +285,7 @@ fn datablock_kind(
             ("SharedDB", _) => DataBlockKind::Global,
             ("IDBofFB", Some("FB")) => DataBlockKind::Instance,
             ("DBOfType", Some("UDT")) => DataBlockKind::Udt,
+            ("IDBofFBT", Some("FBT")) => DataBlockKind::TechnologyObject,
             _ => DataBlockKind::Unknown,
         };
     }
@@ -291,8 +294,11 @@ fn datablock_kind(
     };
     match rid >> 16 {
         0x9200 if number == Some(u64::from(rid & 0xffff)) => DataBlockKind::Global,
-        0x9300 => DataBlockKind::Instance,
+        // 0x0205: instance DBs of system FBs, such as the F-runtime's (one PLC)
+        0x9300 | 0x0205 => DataBlockKind::Instance,
         0x91fd | 0x91ff => DataBlockKind::Udt,
+        // a SpeedAxis, the only technology object seen
+        0x0204 => DataBlockKind::TechnologyObject,
         _ => DataBlockKind::Unknown,
     }
 }
@@ -389,6 +395,27 @@ mod tests {
             DataBlockKind::Udt
         );
         assert_eq!(datablock_kind(&[], None, Some(1)), DataBlockKind::Unknown);
+        // an F-runtime instance DB and the SpeedAxis of a CPU 1512SP F-1 PN FW V4.1.6 (lab, 2026-12-17)
+        assert_eq!(
+            datablock_kind(&[], Some(0x0205_0087), Some(30000)),
+            DataBlockKind::Instance
+        );
+        assert_eq!(
+            datablock_kind(&[], Some(0x0204_0035), Some(333)),
+            DataBlockKind::TechnologyObject
+        );
+        let axis = vec![
+            ("type".into(), "IDBofFBT".into()),
+            ("oftype".into(), "FBT".into()),
+        ];
+        assert_eq!(
+            datablock_kind(&axis, Some(0x0204_0035), Some(333)),
+            DataBlockKind::TechnologyObject
+        );
+        assert_eq!(
+            BlockType::of_class(crate::program::class::TECHNOLOGY_OBJECT),
+            Some(BlockType::Db)
+        );
         let idb = vec![
             ("type".into(), "IDBofFB".into()),
             ("oftype".into(), "FB".into()),

@@ -997,6 +997,7 @@ fn ident_es(data: &[u8]) -> Option<String> {
                     block_properties::DataBlockKind::Global => "global",
                     block_properties::DataBlockKind::Instance => "instance",
                     block_properties::DataBlockKind::Udt => "udt",
+                    block_properties::DataBlockKind::TechnologyObject => "technology_object",
                     block_properties::DataBlockKind::Unknown => "unknown",
                 })
                 .to_string(),

@@ -158,6 +158,11 @@ pub struct Client {
     session_key_since: Instant,
     session_key_renewal: Option<Duration>,
     test_key2: Option<[u8; 24]>,
+    /// The key inside the SecurityKey blob signs the V3 frames, not the one derived from it:
+    /// on an S7-1200 that names no public key. A CPU 1215C (6ES7 215-1HG40-0XB0) on FW V4.0
+    /// resets the connection on the derived key (gijzelaerr/s7commplus-python#335); the only
+    /// CPU seen to do so.
+    blob_key_signs: bool,
     renewing: bool,
     /// The key family (two hex digits) whose bundled keys `connect` should probe.
     probe_family: Option<String>,
@@ -300,9 +305,20 @@ struct ConnectFailure {
 /// a challenge without a key id, and accepts a bundled family-00 key (TIA Portal V21
 /// capture of 2026-11-30).
 fn names_s7_1500(server_session_version: &[u8]) -> bool {
-    [b"6ES7 51", b"6AG1 51"].iter().any(|pattern| {
+    names_order_number(server_session_version, [b"6ES7 51", b"6AG1 51"])
+}
+
+/// Whether a ServerSessionVersion names an S7-1200: an order number `6ES7 21x-` or
+/// `6AG1 21x-` (s7commplus `_S7_1200_ORDER_NUMBER`). A CPU 1215C on FW V4.0 sends a
+/// challenge without a key id, and accepts a bundled family-01 key (gijzelaerr/s7commplus-python#335).
+fn names_s7_1200(server_session_version: &[u8]) -> bool {
+    names_order_number(server_session_version, [b"6ES7 21", b"6AG1 21"])
+}
+
+fn names_order_number(server_session_version: &[u8], patterns: [&[u8; 7]; 2]) -> bool {
+    patterns.iter().any(|pattern| {
         server_session_version.windows(pattern.len() + 2).any(|w| {
-            &w[..pattern.len()] == *pattern
+            w[..pattern.len()] == **pattern
                 && w[pattern.len()].is_ascii_digit()
                 && w[pattern.len() + 1] == b'-'
         })
@@ -311,12 +327,14 @@ fn names_s7_1500(server_session_version: &[u8]) -> bool {
 
 /// The 24-byte session key and the SecurityKey struct for a challenge, with fresh
 /// random draws. `test_key` fixes the draw the session key derives from (key2 on real
-/// PLCs, key1 on PLCSIM) for the emulator.
+/// PLCs, key1 on PLCSIM) for the emulator. With `blob_key_signs` the session key is the
+/// blob's key2 itself.
 fn security_key_for(
     family: KeyFamily,
     public_key: &[u8],
     challenge: &[u8],
     test_key: Option<[u8; 24]>,
+    blob_key_signs: bool,
 ) -> Result<([u8; 24], Vec<u8>)> {
     let (blob, key) = loop {
         let built = if family == KeyFamily::Plcsim {
@@ -331,6 +349,7 @@ fn security_key_for(
                 draws.key2 = key2;
             }
             session_key::build_blob(family, public_key, challenge, &draws)
+                .map(|(blob, derived)| (blob, if blob_key_signs { draws.key2 } else { derived }))
         };
         match built {
             Ok(result) => break result,
@@ -440,6 +459,7 @@ impl Client {
             session_key_since: Instant::now(),
             session_key_renewal: options.session_key_renewal,
             test_key2: options.test_key2,
+            blob_key_signs: false,
             renewing: false,
             probe_family: None,
             awaiting_key_setup: false,
@@ -555,6 +575,7 @@ impl Client {
         };
         self.pre_legitimized =
             reply.return_value != 0 && return_value_code(reply.return_value) == 17;
+        self.blob_key_signs = reply.fingerprint.is_none() && names_s7_1200(&server_session_version);
         // A V1 PLC without TLS that sends a challenge wants the SessionKey handshake.
         let pending_key = match (&reply.challenge, use_tls) {
             (Some(challenge), false) => Some(
@@ -563,7 +584,8 @@ impl Client {
                     reply
                         .fingerprint
                         .as_deref()
-                        .or_else(|| names_s7_1500(&server_session_version).then_some("00")),
+                        .or_else(|| names_s7_1500(&server_session_version).then_some("00"))
+                        .or_else(|| names_s7_1200(&server_session_version).then_some("01")),
                     options.session_key_fingerprint.as_deref(),
                     options.test_key2,
                 )?,
@@ -590,10 +612,17 @@ impl Client {
                 } else {
                     server_session_version.clone()
                 };
-                request.extend_from_slice(&keyed::setup_session_payload(
+                request.extend_from_slice(&keyed::setup_session_payload_with(
                     self.session_id,
                     &echo,
                     security_key,
+                    // TIA Portal sends this form when the blob's key signs; that CPU is only
+                    // tested with it.
+                    if self.blob_key_signs {
+                        QualifierForm::Vlq
+                    } else {
+                        QualifierForm::Fixed
+                    },
                 ));
             }
             None => request.extend_from_slice(&message::setup_session_payload(
@@ -694,7 +723,13 @@ impl Client {
         })?;
         let public_key = session_key::public_key(&fingerprint)
             .ok_or_else(|| Error::Protocol(format!("no bundled public key for {fingerprint}")))?;
-        let (key, security_key) = security_key_for(family, &public_key, challenge, test_key2)?;
+        let (key, security_key) = security_key_for(
+            family,
+            &public_key,
+            challenge,
+            test_key2,
+            self.blob_key_signs,
+        )?;
         Ok((
             SessionKey {
                 key,
@@ -753,6 +788,7 @@ impl Client {
             &current.public_key,
             &challenge,
             self.test_key2,
+            self.blob_key_signs,
         )?;
         let payload = message::set_variable_payload(
             self.session_id,
@@ -2789,6 +2825,8 @@ mod names_s7_1500_tests {
         assert!(super::names_s7_1500(b"1;6AG1 511-1AK02-2AB0 ;V2.9"));
         assert!(!super::names_s7_1500(b"1;6ES7 215-1AG40-0XB0 ;V4.2"));
         assert!(!super::names_s7_1500(b"1;6ES7 51"));
+        assert!(super::names_s7_1200(b"1;6ES7 215-1HG40-0XB0 ;V4.0"));
+        assert!(!super::names_s7_1200(b"1;6ES7 512-1SK01-0AB0 ;V1.8"));
     }
 }
 

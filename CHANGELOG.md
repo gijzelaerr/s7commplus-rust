@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- An S7-1200 that names no public key, as a CPU 1215C on FW V4.0 (6ES7 215-1HG40-0XB0) does, now
+  connects: the client tries the bundled S7-1200 keys and signs with the key inside the SecurityKey
+  blob, as s7commplus does (gijzelaerr/s7commplus-python#335). Checked against an emulator, not
+  yet on that CPU with this client.
 - The decoder oracle answers all 44 kinds of the s7commplus-lean 1.1.0 conformance corpus (was 12).
 - Fixed: SystemEvents of 17 to 19 bytes failed the reply; a SystemEvent between the fragments of a
   reply, or without its trailer, broke reassembly.

@@ -262,6 +262,22 @@ pub fn setup_session_payload(
     server_session_version: &[u8],
     security_key: &[u8],
 ) -> Vec<u8> {
+    setup_session_payload_with(
+        session_id,
+        server_session_version,
+        security_key,
+        QualifierForm::Fixed,
+    )
+}
+
+/// [`setup_session_payload`] with a choice of ObjectQualifier: TIA Portal ends the setup of
+/// a CPU 1215C on FW V4.0 with the VLQ form.
+pub fn setup_session_payload_with(
+    session_id: u32,
+    server_session_version: &[u8],
+    security_key: &[u8],
+    form: QualifierForm,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&session_id.to_be_bytes());
     vlq::put_u32(&mut out, 2);
@@ -273,7 +289,7 @@ pub fn setup_session_payload(
     vlq::put_u32(&mut out, 2);
     out.extend_from_slice(&crate::message::strip_paom_string(server_session_version));
     out.push(0);
-    put_object_qualifier(&mut out, QualifierForm::Fixed, 0);
+    put_object_qualifier(&mut out, form, 0);
     out.extend_from_slice(&[0, 0, 0, 0]);
     out
 }

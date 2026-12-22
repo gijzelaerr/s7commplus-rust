@@ -99,6 +99,35 @@ class FamilyOnlyServer(SessionKeyServer):
             self._public_key_fingerprint = full
 
 
+class BlobKeyServer(SessionKeyServer):
+    """A CPU 1215C (6ES7 215-1HG40-0XB0) on FW V4.0: its CreateObject names no public key, and
+    it verifies frames with the key inside the SecurityKey blob instead of the one derived from
+    it (gijzelaerr/s7commplus-python#335). It is only tested with the V2 ObjectQualifier in the
+    session setup, so this emulator refuses the V1 one."""
+
+    @staticmethod
+    def _build_server_session_version_struct() -> bytes:
+        return SessionKeyServer._build_server_session_version_struct().replace(
+            b"1;6ES7 215-1AG40-0XB0 ;V4.2", b"1;6ES7 215-1HG40-0XB0 ;V4.0"
+        )
+
+    def _handle_create_object(self, seq_num: int, request_data: bytes) -> bytes:
+        full = self._public_key_fingerprint
+        self._public_key_fingerprint = (
+            ""  # the emulator sends the challenge only with a fingerprint
+        )
+        try:
+            return super()._handle_create_object(seq_num, request_data)
+        finally:
+            self._public_key_fingerprint = full
+
+    def _is_valid_session_key_setup(self, request_data: bytes) -> bool:
+        v2_qualifier = bytes.fromhex("896b0004") + bytes(6)
+        return request_data.endswith(
+            v2_qualifier
+        ) and super()._is_valid_session_key_setup(request_data)
+
+
 def give_python_client_key2() -> None:
     """The Python client builds its blob with KEY2, so it derives the emulator's key."""
     original = authenticator.RealPlcAuthenticator.__init__
@@ -183,15 +212,18 @@ def emulator(
     tls: tuple[str, str] | None = None,
     fingerprint: str | None = None,
     family_only: bool = False,
+    blob_key_signs: bool = False,
     **options: object,
 ) -> Iterator[S7CommPlusServer]:
     version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
     if fingerprint is not None:
         server_class = FamilyOnlyServer if family_only else SessionKeyServer
+        if blob_key_signs:
+            server_class = BlobKeyServer
         server: S7CommPlusServer = server_class(
             public_key_fingerprint=fingerprint,
             session_challenge=CHALLENGE,
-            session_key=SESSION_KEY,
+            session_key=KEY2 if blob_key_signs else SESSION_KEY,
             **options,  # type: ignore[arg-type]
         )
     else:
@@ -666,6 +698,17 @@ def family_only_checks() -> None:
             other_family.returncode != 0 and "does not belong" in other_family.stderr,
             f"family-only key id: a key of another family is refused: {other_family.stderr.strip()!r}",
         )
+    # An S7-1200 on FW V4.0: no key id, and the key inside the blob signs the frames.
+    with emulator(fingerprint="01:BD426B091F08731A", blob_key_signs=True) as server:
+        for flags in (
+            key2,
+            key2 + ("--session-key-fingerprint", "01:BD426B091F08731A"),
+        ):
+            read = cli(server.port, "read", "1", "2", "4", flags=flags)
+            expect(
+                read.returncode == 0 and read.stdout.strip() == "02030405",
+                f"S7-1200 FW V4.0 without a key id: read: {read.stdout!r} {read.stderr!r}",
+            )
 
 
 def comment_checks(

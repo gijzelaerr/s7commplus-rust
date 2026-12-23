@@ -207,7 +207,7 @@ pub struct Client {
     /// Set by [`Client::disconnect`]: an auto-reconnecting read then fails.
     closed: bool,
     /// Data subscriptions live when the previous session ended, for `resubscribe`.
-    lost_subscriptions: Vec<(u32, Vec<SubscriptionItem>, SubscriptionSettings)>,
+    lost_subscriptions: Vec<LostSubscription>,
     /// Most items per multi-item request.
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
@@ -1722,6 +1722,16 @@ impl Drop for Client {
     }
 }
 
+/// A data subscription to create again: its old id, items and settings.
+type LostSubscription = (u32, Vec<SubscriptionItem>, SubscriptionSettings);
+
+/// Ends the subscriptions of a session, adding the live ones to those still waiting for
+/// [`Client::resubscribe`]. Ids are per session: a live one can have the id of a waiting one.
+fn remember_lost(lost: &mut Vec<LostSubscription>, live: &mut subscription::Registry) {
+    lost.extend(live.specs());
+    live.clear();
+}
+
 pub use crate::browse::TypeObject;
 
 /// A block name: UTF-16BE when it contains a zero byte (the emulator), one byte per
@@ -1887,16 +1897,7 @@ impl Client {
     /// The tag catalog and request limits carry over. A failed attempt leaves the
     /// client disconnected; it can be repeated once the PLC is back.
     pub fn reconnect(&mut self) -> Result<()> {
-        for spec in self.subscriptions.specs() {
-            if !self
-                .lost_subscriptions
-                .iter()
-                .any(|(id, _, _)| *id == spec.0)
-            {
-                self.lost_subscriptions.push(spec);
-            }
-        }
-        self.subscriptions.clear();
+        remember_lost(&mut self.lost_subscriptions, &mut self.subscriptions);
         self.alarm_subscriptions.clear();
         self.retired_alarm_subscriptions.clear();
         self.alarm_frames.clear();
@@ -2833,6 +2834,25 @@ mod names_s7_1500_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_subscriptions_with_the_same_old_id_stay_apart() {
+        // s7commplus-python #317 and #318: the PLC gives an id again in the next session.
+        let settings = |cycle_ms| SubscriptionSettings {
+            cycle_ms,
+            ..SubscriptionSettings::default()
+        };
+        let mut lost = Vec::new();
+        let mut live = subscription::Registry::default();
+        live.register(5, Vec::new(), 1, settings(100));
+        remember_lost(&mut lost, &mut live);
+        live.register(5, Vec::new(), 1, settings(200));
+        live.register(6, Vec::new(), 2, settings(300));
+        remember_lost(&mut lost, &mut live);
+        remember_lost(&mut lost, &mut live); // nothing live: keeps the waiting ones
+        let waiting: Vec<_> = lost.iter().map(|(id, _, s)| (*id, s.cycle_ms)).collect();
+        assert_eq!(waiting, [(5, 100), (5, 200), (6, 300)]);
+    }
 
     #[test]
     fn a_technology_object_is_a_data_block() {

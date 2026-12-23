@@ -1,12 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-23)
 
 - An S7-1200 that names no public key, as a CPU 1215C on FW V4.0 (6ES7 215-1HG40-0XB0) does, now
   connects: the client tries the bundled S7-1200 keys and signs with the key inside the SecurityKey
   blob, as s7commplus does (gijzelaerr/s7commplus-python#335). Checked on
   that CPU, read-only: the tag list and 20 tag values equal those of the Python client.
-- The decoder oracle answers all 44 kinds of the s7commplus-lean 1.1.0 conformance corpus (was 12).
+- The decoder oracle answers all 44 kinds of the s7commplus-lean conformance corpus (was 12).
 - Fixed: SystemEvents of 17 to 19 bytes failed the reply; a SystemEvent between the fragments of a
   reply, or without its trailer, broke reassembly.
 - Fixed: a read the PLC refused as a whole now fails each item with its return value; a write reply
@@ -25,6 +25,13 @@
   SINUMERIK ONE (`6FC5 5xx`, `6FC5 317`) counts as an S7-1500, as s7commplus does
   (gijzelaerr/s7commplus-python#327).
 - The device table holds every CPU of TIA Portal V21.1's catalog (348 entries, was 76).
+- `browse()`, `list_datablocks` and `ProgramObject::is_datablock` include technology-object data
+  blocks (ClassId 4600), such as a SpeedAxis. New: `program::class::TECHNOLOGY_OBJECT`,
+  `program::class::is_datablock` and the variant `DataBlockKind::TechnologyObject`, which an
+  exhaustive match needs an arm for.
+- Fixed: when two lost subscriptions had the same old id, which can happen after a second
+  reconnect, only one of them was recreated and the other was silently forgotten.
+- The conformance corpus is that of s7commplus-lean v0.3.0.
 
 ## 0.1.0
 

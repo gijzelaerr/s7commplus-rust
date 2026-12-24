@@ -1,0 +1,38 @@
+name: Tried it on a PLC
+description: Tell us which PLC you used and what worked, even if all of it did
+title: "[plc]: "
+body:
+  - type: markdown
+    attributes:
+      value: "Leave out IP addresses, passwords, keys and plant names. Check packet captures before you attach them. Use an isolated, non-safety-critical controller."
+  - type: input
+    id: version
+    attributes:
+      label: Library version, language version and operating system
+      placeholder: 0.1.0, Rust 1.97, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: plc
+    attributes:
+      label: PLC model and firmware
+      description: 'The order code (6ES7 ...) is best. Write "emulator" or "none" if no PLC was involved.'
+      placeholder: CPU 1511-1 PN, 6ES7 511-1AK02-0AB0, FW V2.9
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: "How you connect"
+      placeholder: "TLS or not, password or not, PLCSIM or real CPU"
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked?
+      placeholder: Connecting, reading DB1, reading a tag by name
+    validations:
+      required: true
+  - type: textarea
+    id: failed
+    attributes:
+      label: What did not work, or was hard to find out?

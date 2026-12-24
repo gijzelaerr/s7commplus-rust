@@ -2522,6 +2522,7 @@ impl Client {
                 if left.is_zero() || !self.iso.wait_readable(left, self.request_timeout)? {
                     return Ok(None);
                 }
+                self.iso.set_timeout(self.request_timeout)?;
                 #[cfg(feature = "tls")]
                 if let Some(tls) = &mut self.tls {
                     // A record without application data, such as a session ticket, starts no message.
@@ -2529,6 +2530,7 @@ impl Client {
                     continue;
                 }
             }
+            self.iso.set_timeout(self.request_timeout)?;
             let (frame_version, data) = self.receive_message()?;
             let Some(data) = self.application_data(frame_version, data, &mut events)? else {
                 continue;

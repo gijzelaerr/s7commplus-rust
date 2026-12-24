@@ -19,6 +19,9 @@ const COTP_DT: u8 = 0xf0;
 pub struct IsoConnection {
     stream: TcpStream,
     dst_ref: u16,
+    timeout: Duration,
+    /// When the reply being read is late; `None` when the timeout is too long to express.
+    deadline: Option<Instant>,
     /// The negotiated TPDU size.
     pub pdu_size: usize,
 }
@@ -78,6 +81,8 @@ impl IsoConnection {
         let mut connection = IsoConnection {
             stream,
             dst_ref: 0,
+            timeout,
+            deadline: Instant::now().checked_add(timeout),
             pdu_size: 240,
         };
         connection.send_raw(&tpkt(&connection_request(remote_tsap))?)?;
@@ -115,10 +120,43 @@ impl IsoConnection {
         Ok(())
     }
 
-    /// Sets how long a receive may wait.
-    pub fn set_timeout(&self, timeout: Duration) -> Result<()> {
+    /// Sets how long a whole reply may take, however many reads and frames it comes in.
+    /// The time runs from this call, and again from each [`IsoConnection::send`].
+    pub fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.stream.set_read_timeout(Some(timeout))?;
         self.stream.set_write_timeout(Some(timeout))?;
+        self.timeout = timeout;
+        self.restart_deadline();
+        Ok(())
+    }
+
+    fn restart_deadline(&mut self) {
+        self.deadline = Instant::now().checked_add(self.timeout);
+    }
+
+    /// Fills `buffer` before the deadline; a peer that sends a byte now and then cannot
+    /// stretch it.
+    fn read_exact(&mut self, buffer: &mut [u8]) -> Result<()> {
+        let mut read = 0;
+        while read < buffer.len() {
+            if let Some(deadline) = self.deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Error::Timeout);
+                }
+                // macOS refuses socket options once the peer has closed; a read then does
+                // not wait.
+                let _ = self
+                    .stream
+                    .set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            }
+            match self.stream.read(&mut buffer[read..]) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -157,12 +195,14 @@ impl IsoConnection {
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         let mut pdu = vec![2, COTP_DT, 0x80];
         pdu.extend_from_slice(data);
-        self.send_raw(&tpkt(&pdu)?)
+        self.send_raw(&tpkt(&pdu)?)?;
+        self.restart_deadline();
+        Ok(())
     }
 
     fn receive_tpkt(&mut self) -> Result<Vec<u8>> {
         let mut header = [0u8; 4];
-        self.stream.read_exact(&mut header)?;
+        self.read_exact(&mut header)?;
         if header[0] != 3 {
             return Err(Error::Protocol(format!(
                 "invalid TPKT version {}",
@@ -174,7 +214,7 @@ impl IsoConnection {
             return Err(Error::Protocol("invalid TPKT length".into()));
         }
         let mut payload = vec![0u8; length - 4];
-        self.stream.read_exact(&mut payload)?;
+        self.read_exact(&mut payload)?;
         Ok(payload)
     }
 

@@ -384,6 +384,18 @@ def tls_checks(directory: str) -> None:
             ca.returncode == 0 and ca.stdout.strip() == "aabb",
             f"TLS: verified against the CA: {ca.stdout!r} {ca.stderr!r}",
         )
+        # the certificate names 127.0.0.1 only
+        other_name = subprocess.run(
+            [str(CLI), "--tls-ca", cert_path, "localhost", str(server.port), "info"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        expect(
+            other_name.returncode != 0 and "not valid for name" in other_name.stderr,
+            f"TLS: a certificate for another host is refused: {other_name.stderr.strip()!r}",
+        )
         wrong = cli(server.port, "info", flags=("--tls-pin", "00" * 32))
         expect(
             wrong.returncode != 0 and "pinned" in wrong.stderr,

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::tls::{TlsChannel, TlsOptions};
 
 /// How to connect.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// The TCP port, 102 on a PLC.
     pub port: u16,
@@ -71,6 +71,27 @@ pub struct ConnectOptions {
     /// Whether a read that finds the connection lost reconnects and runs once more
     /// ([`Client::set_auto_reconnect`]).
     pub auto_reconnect: bool,
+}
+
+/// Leaves out the password, which would otherwise end up in logs.
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("ConnectOptions");
+        out.field("port", &self.port)
+            .field("timeout", &self.timeout)
+            .field("request_timeout", &self.request_timeout);
+        #[cfg(feature = "tls")]
+        out.field("tls", &self.tls);
+        out.field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("username", &self.username)
+            .field("session_key_fingerprint", &self.session_key_fingerprint)
+            .field("session_key_renewal", &self.session_key_renewal)
+            .field("remote_tsap", &self.remote_tsap)
+            .field("max_items_per_request", &self.max_items_per_request)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ConnectOptions {
@@ -215,7 +236,6 @@ pub struct Client {
     connected: bool,
 }
 
-/// Function codes whose IntegrityId comes from the read counter.
 /// The object-qualifier form of data requests (s7commplus `object_qualifier_version`):
 /// the fixed-width V1 form on a plain V1 session, the VLQ form on V2/V3 and on a V1
 /// SessionKey session. A CPU 1512SP F-1 PN FW V1.8.4 (key family 00) resets the
@@ -258,6 +278,7 @@ fn request_bytes(
     request
 }
 
+/// Function codes whose IntegrityId comes from the read counter.
 fn reads(function: u16) -> bool {
     matches!(
         function,
@@ -1036,10 +1057,23 @@ impl Client {
         Ok(Some(data))
     }
 
+    /// Ends the session after an error that leaves the stream at an unknown place, or a
+    /// reply outstanding: a later request could not tell its reply from the rest.
+    fn abandon<T>(&mut self, error: Error) -> Result<T> {
+        self.connected = false;
+        self.iso.close();
+        Err(error)
+    }
+
     /// Receives the reply to the request with this function and sequence number,
     /// passing over skippable SystemEvents, queueing notifications and skipping stale
-    /// replies.
+    /// replies. Any failure ends the session.
     fn receive_reply(&mut self, expected_function: u16, sequence: u16) -> Result<(u8, Vec<u8>)> {
+        self.await_reply(expected_function, sequence)
+            .or_else(|e| self.abandon(e))
+    }
+
+    fn await_reply(&mut self, expected_function: u16, sequence: u16) -> Result<(u8, Vec<u8>)> {
         let mut events = 0;
         let mut stale = 0;
         loop {
@@ -1154,7 +1188,12 @@ impl Client {
             Some(key) => keyed::seal_v3(&key.key, &request),
             None => message::encode_frame(self.protocol_version, &request),
         };
-        self.send_frame(&frame)?;
+        match self.send_frame(&frame) {
+            Ok(()) => {}
+            // too large for one TPDU: nothing was sent
+            Err(e @ Error::Argument(_)) => return Err(e),
+            Err(e) => return self.abandon(e),
+        }
         if self.with_integrity_id {
             if read {
                 self.integrity_id_read = self.integrity_id_read.wrapping_add(1);
@@ -2467,13 +2506,27 @@ impl Client {
         if !self.connected {
             return Err(Error::NotConnected);
         }
-        let deadline = Instant::now() + timeout;
+        match self.await_notification(Instant::now() + timeout) {
+            Ok(Some(message)) => Ok(message),
+            Ok(None) => Err(Error::Timeout),
+            Err(e) => self.abandon(e),
+        }
+    }
+
+    /// The next notification to arrive before `deadline`, or `None`.
+    fn await_notification(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>> {
         let mut events = 0;
         loop {
             if self.stream.is_empty() && !self.message_waiting()? {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() || !self.iso.wait_readable(left, self.request_timeout)? {
-                    return Err(Error::Timeout);
+                    return Ok(None);
+                }
+                #[cfg(feature = "tls")]
+                if let Some(tls) = &mut self.tls {
+                    // A record without application data, such as a session ticket, starts no message.
+                    tls.read_records(&mut self.iso)?;
+                    continue;
                 }
             }
             let (frame_version, data) = self.receive_message()?;
@@ -2481,7 +2534,7 @@ impl Client {
                 continue;
             };
             if data.first() == Some(&message::opcode::NOTIFICATION) {
-                return Ok(data);
+                return Ok(Some(data));
             }
             // A late reply to an earlier request: nothing waits for it any more.
         }

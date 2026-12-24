@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The calling TSAP of an S7CommPlus client.
 pub const LOCAL_TSAP: u16 = 0x0600;
@@ -48,14 +48,30 @@ fn tpkt(payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The first TCP connection an address of `host` accepts within `timeout` in all.
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let mut failure = None;
+    for address in (host, port).to_socket_addrs()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => failure = Some(e),
+        }
+    }
+    Err(match failure {
+        Some(e) => e.into(),
+        None => Error::Argument(format!("cannot resolve {host}")),
+    })
+}
+
 impl IsoConnection {
     /// Opens TCP and the COTP connection.
     pub fn connect(host: &str, port: u16, timeout: Duration, remote_tsap: &[u8]) -> Result<Self> {
-        let address = (host, port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| Error::Argument(format!("cannot resolve {host}")))?;
-        let stream = TcpStream::connect_timeout(&address, timeout)?;
+        let stream = connect_tcp(host, port, timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
@@ -115,7 +131,10 @@ impl IsoConnection {
         let result = self.stream.peek(&mut byte);
         self.stream.set_read_timeout(Some(restore))?;
         match result {
-            Ok(0) => Err(Error::Protocol("the PLC closed the connection".into())),
+            Ok(0) => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the PLC closed the connection",
+            ))),
             Ok(_) => Ok(true),
             Err(e)
                 if matches!(

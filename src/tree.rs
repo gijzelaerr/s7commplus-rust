@@ -445,12 +445,36 @@ impl Object {
         }
     }
 
-    /// Builds the object from a closed item sequence.
+    /// Builds the object from a closed item sequence; `None` when the items do not form one
+    /// object, or nest deeper than 64 levels.
     pub fn from_items(items: &[Item]) -> Option<Object> {
+        if nesting(items) > MAX_DEPTH {
+            return None;
+        }
         let mut index = 0;
         let object = build_object(items, &mut index)?;
         (index == items.len()).then_some(object)
     }
+}
+
+/// Deepest nesting [`Object::from_items`] accepts: it, [`Object::walk`] and dropping the
+/// object recurse, and a PLC must not be able to exhaust the stack.
+const MAX_DEPTH: usize = 64;
+
+/// How deep the objects and structs of `items` nest.
+fn nesting(items: &[Item]) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    for item in items {
+        match item {
+            Item::ObjectStart { .. } | Item::AttributeStruct(..) | Item::MemberStruct(..) => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            Item::ObjectEnd | Item::StructEnd => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 fn build_struct(items: &[Item], index: &mut usize) -> Option<Vec<(u32, Attr)>> {
@@ -528,6 +552,25 @@ fn build_object(items: &[Item], index: &mut usize) -> Option<Object> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let nested = |depth: usize| {
+            let start = Item::ObjectStart {
+                relation_id: 1,
+                class_id: 2,
+                class_flags: 0,
+                attribute_id: 0,
+                attribute_flags: 0,
+            };
+            let mut items = vec![start; depth];
+            items.extend(vec![Item::ObjectEnd; depth]);
+            items
+        };
+        assert!(Object::from_items(&nested(64)).is_some());
+        assert!(Object::from_items(&nested(65)).is_none());
+        assert!(Object::from_items(&nested(1_000_000)).is_none());
+    }
 
     #[test]
     fn tree_round_trip() {

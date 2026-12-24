@@ -4,11 +4,12 @@
 
 use crate::error::{Error, Result};
 use crate::transport::IsoConnection;
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{WebPkiServerVerifier, verify_server_name};
 use rustls::crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -142,6 +143,8 @@ impl ServerCertVerifier for CaOrListed {
                     .iter()
                     .any(|c| c.as_ref() == end_entity.as_ref()) =>
             {
+                // webpki stops at the CA certificate before it compares the names.
+                verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
                 Ok(ServerCertVerified::assertion())
             }
             other => other,
@@ -284,7 +287,6 @@ impl TlsChannel {
         flush(&mut self.connection, iso)
     }
 
-    /// Receives the next piece of application data.
     /// Whether decrypted bytes are waiting to be read.
     pub fn has_plaintext(&mut self) -> bool {
         self.connection
@@ -293,11 +295,22 @@ impl TlsChannel {
             .unwrap_or(false)
     }
 
+    /// Reads one COTP data TPDU, which need not complete a TLS record or hold application data.
+    pub fn read_records(&mut self, iso: &mut IsoConnection) -> Result<()> {
+        feed(&mut self.connection, iso)
+    }
+
+    /// Receives the next piece of application data.
     pub fn receive(&mut self, iso: &mut IsoConnection) -> Result<Vec<u8>> {
         loop {
             let mut buffer = vec![0u8; 65536];
             match self.connection.reader().read(&mut buffer) {
-                Ok(0) => return Err(Error::Protocol("the PLC closed the TLS session".into())),
+                Ok(0) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the PLC closed the TLS session",
+                    )));
+                }
                 Ok(n) => {
                     buffer.truncate(n);
                     return Ok(buffer);

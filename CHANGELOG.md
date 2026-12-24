@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- The `Debug` output of `ConnectOptions` no longer shows the password.
+- A connection or TLS session that the PLC closes is always `Error::Io`, so auto-reconnect works;
+  a closed TLS session, and one found closed during a wait for a notification, was
+  `Error::Protocol`.
+- A reply that cannot be read or does not belong to the request, and a failed send, end the session
+  (`is_connected` is false, the next auto-reconnecting read connects again). Before, every later
+  request on it could fail.
+- `TlsOptions::ca`: a PLC certificate that is itself listed in the file must name the host too, as
+  the documentation said. *Upgrade note:* use `certificate_sha256` for a certificate that does not.
+- A TLS record without application data no longer ends the session during a wait for a notification.
+- `Client::connect` by host name tries every address of the name, not only the first.
+- `Object::from_items` refuses objects nested deeper than 64 levels, which could overflow the stack.
+
 ## 0.2.0 (2026-12-23)
 
 - An S7-1200 that names no public key, as a CPU 1215C on FW V4.0 (6ES7 215-1HG40-0XB0) does, now

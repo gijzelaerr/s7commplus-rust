@@ -14,6 +14,9 @@
 - A TLS record without application data no longer ends the session during a wait for a notification.
 - `Client::connect` by host name tries every address of the name, not only the first.
 - `Object::from_items` refuses objects nested deeper than 64 levels, which could overflow the stack.
+- The timeout bounds a whole reply. It restarted with every read, so a reply that trickled in could
+  hold a call for minutes.
+- `IsoConnection::set_timeout` takes `&mut self` for it.
 
 ## 0.2.0 (2026-12-23)
 

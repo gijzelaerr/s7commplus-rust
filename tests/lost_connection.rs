@@ -5,10 +5,11 @@
 
 use s7commplus::client::{Client, ConnectOptions};
 use s7commplus::error::Error;
+use s7commplus::transport::{IsoConnection, REMOTE_TSAP};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// COTP confirm, CreateObject, SessionSetup, protection level (refused), the read's value.
 const REPLIES: [&str; 5] = [
@@ -128,4 +129,25 @@ fn debug_output_has_no_password() {
         !text.contains("hunter2") && text.contains("redacted"),
         "{text}"
     );
+}
+
+/// Each byte comes within the timeout, the whole frame does not.
+#[test]
+fn a_frame_that_trickles_in_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        stream.write_all(&unhex(REPLIES[0])).unwrap();
+        stream.write_all(&[3, 0, 1, 0]).unwrap();
+        while stream.write_all(&[0]).is_ok() {
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut iso =
+        IsoConnection::connect("127.0.0.1", port, Duration::from_secs(5), REMOTE_TSAP).unwrap();
+    iso.set_timeout(Duration::from_millis(500)).unwrap();
+    let start = Instant::now();
+    assert!(matches!(iso.receive(), Err(Error::Timeout)));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

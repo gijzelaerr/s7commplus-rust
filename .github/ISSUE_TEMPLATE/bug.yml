@@ -1,0 +1,38 @@
+name: Bug report
+description: Something fails, or gives a wrong value
+title: "[bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: "Leave out IP addresses, passwords, keys and plant names. Check packet captures before you attach them."
+  - type: input
+    id: version
+    attributes:
+      label: Library version, language version and operating system
+      placeholder: 0.1.0, Rust 1.97, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: plc
+    attributes:
+      label: PLC model and firmware
+      description: 'The order code (6ES7 ...) is best. Write "emulator" or "none" if no PLC was involved.'
+      placeholder: CPU 1511-1 PN, 6ES7 511-1AK02-0AB0, FW V2.9
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: "How you connect"
+      placeholder: "TLS or not, password or not, PLCSIM or real CPU"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the full error message.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: The shortest code or command that shows it

@@ -90,7 +90,9 @@ impl Stress {
 /// The options of the session STRESS_SESSION names: plain, sessionkey or tls:SHA256.
 fn options(port: u16) -> ConnectOptions {
     let session = std::env::var("STRESS_SESSION").unwrap_or_default();
+    // One item in each request, so that one read has several of them on their way at once.
     let mut options = ConnectOptions::new()
+        .max_items_per_request(1)
         .port(port)
         .timeout(Duration::from_secs(2))
         .request_timeout(Duration::from_millis(500));

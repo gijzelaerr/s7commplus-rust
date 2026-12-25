@@ -78,6 +78,9 @@ pub struct ConnectOptions {
     pub max_items_per_request: usize,
     /// Largest request frame a multi-item read or write sends (0: no limit).
     pub max_request_bytes: usize,
+    /// How many of the requests a large read is split into may be on their way at once
+    /// (8). 1 waits for each reply before the next request, as writes always do.
+    pub max_parallel: usize,
     /// Whether a read that finds the connection lost reconnects and runs once more
     /// ([`Client::set_auto_reconnect`]).
     pub auto_reconnect: bool,
@@ -156,6 +159,12 @@ impl ConnectOptions {
         self
     }
 
+    /// Sets [`max_parallel`](Self::max_parallel).
+    pub fn max_parallel(mut self, requests: usize) -> Self {
+        self.max_parallel = requests;
+        self
+    }
+
     /// Sets [`auto_reconnect`](Self::auto_reconnect).
     pub fn auto_reconnect(mut self, enabled: bool) -> Self {
         self.auto_reconnect = enabled;
@@ -179,6 +188,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("remote_tsap", &self.remote_tsap)
             .field("max_items_per_request", &self.max_items_per_request)
             .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_parallel", &self.max_parallel)
             .field("auto_reconnect", &self.auto_reconnect)
             .finish_non_exhaustive()
     }
@@ -200,6 +210,7 @@ impl Default for ConnectOptions {
             remote_tsap: REMOTE_TSAP.to_vec(),
             max_items_per_request: 50,
             max_request_bytes: 900,
+            max_parallel: 8,
             auto_reconnect: false,
         }
     }
@@ -323,6 +334,8 @@ pub struct Client {
     pub max_items_per_request: usize,
     /// Largest multi-item request frame.
     pub max_request_bytes: usize,
+    /// Most requests of one read on their way at once.
+    pub max_parallel: usize,
     connected: bool,
 }
 
@@ -604,6 +617,7 @@ impl Client {
             relation_id: subscription::FIRST_RELATION_ID,
             max_items_per_request: options.max_items_per_request,
             max_request_bytes: options.max_request_bytes,
+            max_parallel: options.max_parallel,
             connected: false,
         };
         let result = client.handshake(host, options, deadline);
@@ -1233,10 +1247,64 @@ impl Client {
         payload: &[u8],
         integrity_tail: usize,
     ) -> Result<Vec<u8>> {
+        let sequence = self.start_request(function, payload, integrity_tail, true)?;
+        self.finish_request(function, sequence)
+    }
+
+    /// Sends read requests, up to `max_parallel` of them before the first reply, and
+    /// returns the reply payloads in order. A PLC answers requests in the order it got
+    /// them. After a refusal no more are sent, but the replies on their way are read, so
+    /// that the session stays usable.
+    fn request_many(
+        &mut self,
+        function: u16,
+        payloads: &[Vec<u8>],
+        integrity_tail: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut replies = Vec::with_capacity(payloads.len());
+        let mut waiting = VecDeque::new();
+        let mut unsent = payloads.iter();
+        let mut failure = None;
+        loop {
+            while failure.is_none() && waiting.len() < self.max_parallel.max(1) {
+                let Some(payload) = unsent.next() else { break };
+                // A key renewal in between would take the replies on their way for stale ones.
+                let first = waiting.is_empty();
+                match self.start_request(function, payload, integrity_tail, first) {
+                    Ok(sequence) => waiting.push_back(sequence),
+                    Err(e) => failure = Some(e),
+                }
+            }
+            let Some(sequence) = waiting.pop_front() else {
+                break;
+            };
+            match self.finish_request(function, sequence) {
+                Ok(reply) => replies.push(reply),
+                Err(e) => failure = failure.or(Some(e)),
+            }
+            if !self.connected {
+                break;
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(replies),
+        }
+    }
+
+    /// Renews the session key when `may_renew` and it is due, and sends a request.
+    fn start_request(
+        &mut self,
+        function: u16,
+        payload: &[u8],
+        integrity_tail: usize,
+        may_renew: bool,
+    ) -> Result<u16> {
         if !self.connected {
             return Err(Error::NotConnected);
         }
         if let (Some(key), Some(every)) = (&self.session_key, self.session_key_renewal)
+            && may_renew
             && !self.renewing
             && keyed::renews_session_key(key.family)
             && self.session_key_since.elapsed() >= every
@@ -1248,7 +1316,11 @@ impl Client {
         } else {
             0x36
         };
-        let sequence = self.send_request(function, payload, integrity_tail, flags)?;
+        self.send_request(function, payload, integrity_tail, flags)
+    }
+
+    /// Receives the reply to a request and returns its payload.
+    fn finish_request(&mut self, function: u16, sequence: u16) -> Result<Vec<u8>> {
         let (_, data) = self.receive_reply(function, sequence)?;
         let (header, payload) = message::split_response(&data)?;
         self.last_raw_payload = payload.to_vec();
@@ -1551,15 +1623,15 @@ impl Client {
         self.retry_read(|this| {
             let form = this.qualifier_form();
             let mut results = Vec::with_capacity(addresses.len());
-            for (start, end) in this.plan(addresses, |chunk| message::read_payload(chunk, form))? {
-                let chunk = &addresses[start..end];
-                let reply = this.request(
-                    function::GET_MULTI_VARIABLES,
-                    &message::read_payload(chunk, form),
-                    4,
-                )?;
-                let reply = message::decode_read_reply(&reply)?;
-                results.extend(reply.item_results(chunk.len())?);
+            let chunks = this.plan(addresses, |chunk| message::read_payload(chunk, form))?;
+            let payloads: Vec<_> = chunks
+                .iter()
+                .map(|&(start, end)| message::read_payload(&addresses[start..end], form))
+                .collect();
+            let replies = this.request_many(function::GET_MULTI_VARIABLES, &payloads, 4)?;
+            for (reply, (start, end)) in replies.iter().zip(chunks) {
+                let reply = message::decode_read_reply(reply)?;
+                results.extend(reply.item_results(end - start)?);
             }
             Ok(results)
         })
@@ -2064,6 +2136,7 @@ impl Client {
         fresh.lost_subscriptions = std::mem::take(&mut self.lost_subscriptions);
         fresh.max_items_per_request = self.max_items_per_request;
         fresh.max_request_bytes = self.max_request_bytes;
+        fresh.max_parallel = self.max_parallel;
         fresh.generation = self.generation + 1;
         fresh.auto_reconnect = self.auto_reconnect;
         fresh.retrying = self.retrying;

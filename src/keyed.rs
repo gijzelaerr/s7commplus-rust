@@ -102,9 +102,9 @@ enum Chain {
 }
 
 /// Opens the fragments of one V3 reply. The first carries a plain HMAC; the second fixes
-/// how the later ones chain for the rest of the reply: plain HMACs of their own, the
-/// state-resume continuation of real firmware, or PLCSIM's feed-forward chain
-/// (s7commplus `FragmentHMACVerifier`).
+/// how the later ones chain for the rest of the reply: plain HMACs of their own
+/// (accepted from an S7-1200 only), the state-resume continuation of real firmware, or
+/// PLCSIM's feed-forward chain (s7commplus `FragmentHMACVerifier`).
 pub struct FragmentVerifier {
     key: [u8; 24],
     inner: Option<[u8; 32]>,
@@ -113,11 +113,12 @@ pub struct FragmentVerifier {
     outer_count: u64,
     last: [u8; 32],
     chain: Option<Chain>,
+    accept_independent: bool,
 }
 
 impl FragmentVerifier {
-    /// A verifier for one reply.
-    pub fn new(key: &[u8; 24]) -> FragmentVerifier {
+    /// A verifier for one reply of a PLC of this key family.
+    pub fn new(key: &[u8; 24], family: KeyFamily) -> FragmentVerifier {
         FragmentVerifier {
             key: *key,
             inner: None,
@@ -126,6 +127,7 @@ impl FragmentVerifier {
             outer_count: 64,
             last: [0; 32],
             chain: None,
+            accept_independent: family == KeyFamily::S71200,
         }
     }
 
@@ -169,7 +171,7 @@ impl FragmentVerifier {
         let chain = match self.chain {
             Some(chain) => chain,
             None => {
-                if same(received, &independent) {
+                if self.accept_independent && same(received, &independent) {
                     Chain::Independent
                 } else if same(received, &resumed().1) {
                     Chain::StateResume
@@ -506,11 +508,24 @@ mod tests {
         let key = [7u8; 24];
         let frame = seal_v3(&key, b"hello");
         let data = &frame[4..frame.len() - 4];
-        assert_eq!(FragmentVerifier::new(&key).open(data).unwrap(), b"hello");
+        assert_eq!(
+            FragmentVerifier::new(&key, KeyFamily::S71200)
+                .open(data)
+                .unwrap(),
+            b"hello"
+        );
         let mut bad = data.to_vec();
         *bad.last_mut().unwrap() ^= 1;
-        assert!(FragmentVerifier::new(&key).open(&bad).is_err());
-        assert!(FragmentVerifier::new(&[8u8; 24]).open(data).is_err());
+        assert!(
+            FragmentVerifier::new(&key, KeyFamily::S71200)
+                .open(&bad)
+                .is_err()
+        );
+        assert!(
+            FragmentVerifier::new(&[8u8; 24], KeyFamily::S71200)
+                .open(data)
+                .is_err()
+        );
     }
 
     #[test]
@@ -523,7 +538,7 @@ mod tests {
             out
         };
         let first = seal(&[b"one"], b"one");
-        let mut verifier = FragmentVerifier::new(&key);
+        let mut verifier = FragmentVerifier::new(&key, KeyFamily::S71200);
         verifier.open(&first).unwrap();
         verifier.open(&seal(&[b"two"], b"two")).unwrap();
         assert!(
@@ -531,8 +546,13 @@ mod tests {
                 .open(&seal(&[&first[1..33], b"three"], b"three"))
                 .is_err()
         );
+        for family in [KeyFamily::S71500, KeyFamily::Plcsim] {
+            let mut verifier = FragmentVerifier::new(&key, family);
+            verifier.open(&first).unwrap();
+            assert!(verifier.open(&seal(&[b"two"], b"two")).is_err());
+        }
 
-        let mut verifier = FragmentVerifier::new(&key);
+        let mut verifier = FragmentVerifier::new(&key, KeyFamily::Plcsim);
         verifier.open(&first).unwrap();
         let second = seal(&[&first[1..33], b"two"], b"two");
         verifier.open(&second).unwrap();

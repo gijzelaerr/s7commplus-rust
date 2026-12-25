@@ -3,7 +3,7 @@
 //! V1 session.
 #![cfg(feature = "std")]
 
-use s7commplus::client::{Client, ConnectOptions};
+use s7commplus::client::{Client, ConnectOptions, DbRange};
 use s7commplus::error::Error;
 use s7commplus::transport::{IsoConnection, REMOTE_TSAP};
 use std::io::{Read, Write};
@@ -225,4 +225,83 @@ fn tls_needs_a_way_to_check_the_certificate() {
     let error = Client::connect("127.0.0.1", &options).err().unwrap();
     assert!(matches!(error, Error::Tls(_)), "{error}");
     assert!(listener.accept().is_err(), "it connected before the check");
+}
+
+/// The read's reply with another sequence number and first byte.
+fn value(sequence: u8, first: u8) -> Vec<u8> {
+    let mut reply = numbered(REPLIES[4], sequence);
+    reply[27] = first;
+    reply
+}
+
+/// Serves one connection: the session setup, then `script`.
+fn serve_script(
+    script: impl FnOnce(&mut TcpStream) + Send + 'static,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        for reply in replies(4) {
+            assert!(read_tpkt(&mut stream));
+            stream.write_all(&reply).unwrap();
+        }
+        script(&mut stream);
+    });
+    (port, server)
+}
+
+fn one_item_each(port: u16) -> Client {
+    let options = options(port).max_items_per_request(1).max_parallel(2);
+    Client::connect("127.0.0.1", &options).unwrap()
+}
+
+#[test]
+fn a_large_read_sends_at_most_max_parallel_requests_ahead() {
+    let (port, server) = serve_script(|stream| {
+        assert!(read_tpkt(stream) && read_tpkt(stream));
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            stream.read(&mut [0]).is_err(),
+            "a third request came before the first reply"
+        );
+        stream.set_read_timeout(None).unwrap();
+        stream.write_all(&value(3, 10)).unwrap();
+        assert!(read_tpkt(stream));
+        stream.write_all(&value(4, 11)).unwrap();
+        stream.write_all(&value(5, 12)).unwrap();
+    });
+    let ranges = [0, 4, 8].map(|start| DbRange {
+        db: 1,
+        start,
+        size: 4,
+    });
+    let values = one_item_each(port).db_read_multi(&ranges).unwrap();
+    let first: Vec<_> = values.iter().map(|v| v.as_ref().unwrap()[0]).collect();
+    assert_eq!(first, [10, 11, 12]);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_request_leaves_the_session_usable() {
+    let (port, server) = serve_script(|stream| {
+        assert!(read_tpkt(stream) && read_tpkt(stream));
+        let refusal = "0300001d02f0807201000e320000054c00000003001100000072010000";
+        stream.write_all(&numbered(refusal, 3)).unwrap();
+        stream.write_all(&value(4, 11)).unwrap();
+        assert!(read_tpkt(stream));
+        stream.write_all(&value(5, 12)).unwrap();
+    });
+    let mut client = one_item_each(port);
+    let ranges = [0, 4].map(|start| DbRange {
+        db: 1,
+        start,
+        size: 4,
+    });
+    let values = client.db_read_multi(&ranges).unwrap();
+    assert_eq!(values, [Err(0x11), Ok(vec![11, 1, 2, 3])]);
+    assert_eq!(client.db_read(1, 8, 4).unwrap()[0], 12);
+    server.join().unwrap();
 }

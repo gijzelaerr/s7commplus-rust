@@ -21,7 +21,7 @@ PLCs speak. It is pure Rust and needs no native libraries:
 
 ```toml
 [dependencies]
-s7commplus-rust = "0.2"
+s7commplus-rust = "0.3"
 ```
 
 The crate is imported as `s7commplus`.

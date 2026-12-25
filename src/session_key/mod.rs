@@ -320,6 +320,7 @@ impl BlobDraws {
 
 /// Why a blob could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BlobError {
     /// The key family is not 00 or 01 (PLCSIM's family 03 has its own [`plcsim`] builders).
     UnsupportedFamily,
@@ -330,6 +331,19 @@ pub enum BlobError {
     /// The ladder input gave the point at infinity (negligible; draw again).
     Infinity,
 }
+
+impl core::fmt::Display for BlobError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            BlobError::UnsupportedFamily => "unsupported key family",
+            BlobError::BadPublicKey => "the public key is not a point on the curve",
+            BlobError::ShortInput => "the public key or challenge is too short",
+            BlobError::Infinity => "the random draw gave the point at infinity",
+        })
+    }
+}
+
+impl core::error::Error for BlobError {}
 
 /// The 180-byte SecurityKey blob and the 24-byte session key, from the controller's
 /// public key (40 bytes) and challenge (at least 18 bytes) and the random draws.

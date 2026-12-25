@@ -230,6 +230,7 @@ pub fn dictionary(adler: u32) -> Option<&'static [u8]> {
 
 /// Why a stream did not decompress.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BlobError {
     /// The stream needs a preset dictionary this build does not have.
     UnknownDictionary(u32),
@@ -258,6 +259,8 @@ impl core::fmt::Display for BlobError {
         }
     }
 }
+
+impl core::error::Error for BlobError {}
 
 /// The most bytes one stream may decompress to.
 pub const MAX_OUTPUT: usize = 64 << 20;

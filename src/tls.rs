@@ -2,7 +2,7 @@
 //! the TLS records travel as the payload of COTP data TPDUs, while TPKT and COTP stay
 //! in the clear.
 
-use crate::error::{Error, Result};
+use crate::error::{Detail, Error, Result};
 use crate::transport::IsoConnection;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WebPkiServerVerifier, verify_server_name};
@@ -19,7 +19,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// How to set up TLS.
+///
+/// The connection needs a way to know the PLC: `ca`, `certificate_sha256` or both. Without
+/// either it is refused, unless `accept_any_certificate` is set.
+///
+/// ```
+/// use s7commplus::tls::TlsOptions;
+///
+/// let options = TlsOptions::new().ca("plc-ca.pem");
+/// ```
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TlsOptions {
     /// A PEM file of CA certificates that must sign the PLC's certificate. The host
     /// name (or address) must then match it too.
@@ -27,6 +37,11 @@ pub struct TlsOptions {
     /// The SHA-256 of the PLC certificate the connection must present. Unlike `ca`
     /// this pins the exact certificate, which suits a self-signed PLC certificate.
     pub certificate_sha256: Option<[u8; 32]>,
+    /// Accept whatever certificate the PLC presents when neither `ca` nor
+    /// `certificate_sha256` is set. The session is then encrypted, but anyone between the
+    /// client and the PLC can take the PLC's place. Meant for a first connection, to read
+    /// the certificate to pin with [`Client::peer_certificate_sha256`](crate::Client::peer_certificate_sha256).
+    pub accept_any_certificate: bool,
     /// A client certificate chain and its key, both PEM.
     pub client_certificate: Option<(PathBuf, PathBuf)>,
     /// Append the session's TLS secrets to the file that the `SSLKEYLOGFILE`
@@ -34,6 +49,60 @@ pub struct TlsOptions {
     /// decrypt a capture. Off by default; without the variable it does nothing. Anyone
     /// with that file can read the session, including its password legitimation.
     pub key_log: bool,
+}
+
+impl TlsOptions {
+    /// The default options; set at least one of the ways to know the PLC.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`ca`](Self::ca), a PEM file.
+    pub fn ca(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca = Some(path.into());
+        self
+    }
+
+    /// Sets [`certificate_sha256`](Self::certificate_sha256).
+    pub fn certificate_sha256(mut self, pin: [u8; 32]) -> Self {
+        self.certificate_sha256 = Some(pin);
+        self
+    }
+
+    /// Sets [`accept_any_certificate`](Self::accept_any_certificate).
+    pub fn accept_any_certificate(mut self, accept: bool) -> Self {
+        self.accept_any_certificate = accept;
+        self
+    }
+
+    /// Sets [`client_certificate`](Self::client_certificate): the chain and its key, both
+    /// PEM files.
+    pub fn client_certificate(
+        mut self,
+        chain: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+    ) -> Self {
+        self.client_certificate = Some((chain.into(), key.into()));
+        self
+    }
+
+    /// Sets [`key_log`](Self::key_log).
+    pub fn key_log(mut self, log: bool) -> Self {
+        self.key_log = log;
+        self
+    }
+
+    /// Refuses options that leave the PLC's certificate unchecked without saying so.
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.ca.is_none() && self.certificate_sha256.is_none() && !self.accept_any_certificate {
+            return Err(Error::Tls(
+                "nothing to check the PLC's certificate with: set TlsOptions::ca or \
+                 certificate_sha256, or accept_any_certificate"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The exporter label and length of the OMS secret.
@@ -178,11 +247,12 @@ fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn tls_error(e: impl std::fmt::Display) -> Error {
-    Error::Tls(e.to_string())
+fn tls_error(e: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::Tls(Detail::caused_by(e))
 }
 
 fn config(options: &TlsOptions) -> Result<ClientConfig> {
+    options.check()?;
     let provider = provider();
     let builder = ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])

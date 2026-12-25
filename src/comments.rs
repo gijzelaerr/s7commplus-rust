@@ -149,6 +149,7 @@ const SOFTDATATYPE: &[(u32, &str)] = &[
 
 /// Why documents could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CommentsError {
     /// A document is not well-formed XML, or holds a number that is not one.
     Malformed(String),
@@ -163,6 +164,8 @@ impl core::fmt::Display for CommentsError {
         }
     }
 }
+
+impl core::error::Error for CommentsError {}
 
 type Result<T> = core::result::Result<T, CommentsError>;
 

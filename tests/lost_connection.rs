@@ -20,6 +20,21 @@ const REPLIES: [&str; 5] = [
     "0300002602f08072010017320000054c00000003000001001400040001020300000072010000",
 ];
 
+/// What a browse gets after the session setup: the data blocks (DB1 alone), the type-info RID
+/// of DB1, and the type objects.
+const BROWSE_REPLIES: [&str; 3] = [
+    "0300006402f0807201005532000004bb000000030000a10000000393580000a381690015140050004c004300500072006f006700720061006da18a0e0001940e0000a38169001506004400420031a39359000401a30200048800a2a20000000072010000",
+    "0300002402f08072010015320000054c0000000400000100129200000100000072010000",
+    "030000c002f080720100b132000004bb000000050000a10000021984163000a38169001500a192000001837f2000a38169001500a38308000c80000003a38314000400a3841100058ca1cea58fb7f48000a38b5e000404a38b5f000801a384630017000006068c070004048c080004008c0900040400a3831a00058ca1cea58fb7f48000a3831c000b0001a3831d000400ab0014020000800900000000000000078ac008000000000000ac00070576616c7565000000a2a20000000072010000",
+];
+
+/// `reply` with another sequence number.
+fn numbered(reply: &str, sequence: u8) -> Vec<u8> {
+    let mut reply = unhex(reply);
+    reply[19] = sequence;
+    reply
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
@@ -65,12 +80,7 @@ fn replies(count: usize) -> Vec<Vec<u8>> {
 }
 
 fn options(port: u16) -> ConnectOptions {
-    ConnectOptions {
-        port,
-        timeout: Duration::from_secs(5),
-        request_timeout: Duration::from_secs(5),
-        ..ConnectOptions::default()
-    }
+    ConnectOptions::new().port(port)
 }
 
 #[test]
@@ -120,10 +130,7 @@ fn every_address_of_a_name_is_tried() {
 
 #[test]
 fn debug_output_has_no_password() {
-    let options = ConnectOptions {
-        password: Some("hunter2".into()),
-        ..ConnectOptions::default()
-    };
+    let options = ConnectOptions::new().password("hunter2");
     let text = format!("{options:?}");
     assert!(
         !text.contains("hunter2") && text.contains("redacted"),
@@ -150,4 +157,72 @@ fn a_frame_that_trickles_in_times_out() {
     let start = Instant::now();
     assert!(matches!(iso.receive(), Err(Error::Timeout)));
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// An S7-1200 on FW V4.1 resets the connection after the first symbolic read of a session.
+#[test]
+fn a_browse_reconnects_only_with_auto_reconnect() {
+    let first = || {
+        let mut replies = replies(4);
+        replies.push(unhex(BROWSE_REPLIES[0]));
+        replies
+    };
+    let mut second = replies(4);
+    second.push(numbered(BROWSE_REPLIES[1], 3));
+    second.push(numbered(BROWSE_REPLIES[2], 4));
+
+    let port = serve(vec![(first(), true)]);
+    let mut client = Client::connect("127.0.0.1", &options(port)).unwrap();
+    let error = client.browse().unwrap_err();
+    assert!(matches!(error, Error::Io(_)), "{error}");
+    assert!(!client.is_connected());
+    assert_eq!(client.connection_generation(), 0);
+
+    let port = serve(vec![(first(), true), (second, false)]);
+    let options = options(port).auto_reconnect(true);
+    let mut client = Client::connect("127.0.0.1", &options).unwrap();
+    let names: Vec<String> = client
+        .browse()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(names, ["DB1.value"]);
+    assert_eq!(client.connection_generation(), 1);
+}
+
+#[test]
+fn an_error_gives_its_cause() {
+    use s7commplus::values::{TagValue, ValueError};
+    use std::error::Error as _;
+
+    let mut all = replies(4);
+    all.extend(BROWSE_REPLIES.map(unhex));
+    let port = serve(vec![(all, true)]);
+    let mut client = Client::connect("127.0.0.1", &options(port)).unwrap();
+    let error = client
+        .write_value("DB1.value", &TagValue::String("x".into()))
+        .unwrap_err();
+    assert!(matches!(error, Error::Argument(_)), "{error}");
+    let cause = error.source().expect("a cause");
+    assert!(cause.is::<ValueError>(), "{cause:?}");
+    assert!(error.to_string().contains(&cause.to_string()), "{error}");
+
+    let error = client.db_read(1, 0, 4).unwrap_err();
+    assert!(error.source().expect("a cause").is::<std::io::Error>());
+    let error = client.db_read(1, 0, 4).unwrap_err();
+    assert!(matches!(error, Error::NotConnected) && error.source().is_none());
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls_needs_a_way_to_check_the_certificate() {
+    use s7commplus::tls::TlsOptions;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let options = options(listener.local_addr().unwrap().port()).tls(TlsOptions::new());
+    let error = Client::connect("127.0.0.1", &options).err().unwrap();
+    assert!(matches!(error, Error::Tls(_)), "{error}");
+    assert!(listener.accept().is_err(), "it connected before the check");
 }

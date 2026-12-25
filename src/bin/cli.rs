@@ -2,7 +2,8 @@
 //!
 //! usage: `s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]`
 //!
-//! Options: --tls, --tls-ca FILE, --tls-pin SHA256HEX, --tls-key-log (TLS secrets to the
+//! Options: --tls-ca FILE, --tls-pin SHA256HEX, --tls-insecure (accept any
+//! certificate; one of the three runs the session over TLS), --tls-key-log (TLS secrets to the
 //! file SSLKEYLOGFILE names, for Wireshark), --password P, --username U,
 //! --max-items N, --max-request-bytes N, --timeout SECONDS,
 //! --session-key-fingerprint FF:HHHHHHHHHHHHHHHH (the public key of a V1 SessionKey PLC
@@ -137,9 +138,6 @@ fn value_text(value: &Value) -> String {
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut options = ConnectOptions::default();
-    let mut tls = false;
-    #[cfg(feature = "tls")]
-    let mut tls_options = s7commplus::tls::TlsOptions::default();
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -151,23 +149,33 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg {
-            "--tls" => tls = true,
+            #[cfg(not(feature = "tls"))]
+            _ if arg.starts_with("--tls") => return Err("built without the tls feature".into()),
+            #[cfg(feature = "tls")]
+            "--tls" => {
+                return Err(
+                    "--tls needs a way to check the PLC: use --tls-pin SHA256HEX, \
+                            --tls-ca FILE, or --tls-insecure to accept any certificate"
+                        .into(),
+                );
+            }
             #[cfg(feature = "tls")]
             "--tls-ca" => {
-                tls = true;
-                tls_options.ca = Some(value()?.into());
+                options.tls.get_or_insert_default().ca = Some(value()?.into());
             }
             #[cfg(feature = "tls")]
             "--tls-pin" => {
-                tls = true;
                 let pin = parse_hex(&value()?)?;
-                tls_options.certificate_sha256 =
+                options.tls.get_or_insert_default().certificate_sha256 =
                     Some(pin.try_into().map_err(|_| "a pin is 32 bytes")?);
             }
             #[cfg(feature = "tls")]
+            "--tls-insecure" => {
+                options.tls.get_or_insert_default().accept_any_certificate = true;
+            }
+            #[cfg(feature = "tls")]
             "--tls-key-log" => {
-                tls = true;
-                tls_options.key_log = true;
+                options.tls.get_or_insert_default().key_log = true;
             }
             "--password" => options.password = Some(value()?),
             "--username" => options.username = Some(value()?),
@@ -187,14 +195,6 @@ fn run(args: &[String]) -> Result<(), String> {
             _ => rest.push(args[i].clone()),
         }
         i += 1;
-    }
-    if tls {
-        #[cfg(feature = "tls")]
-        {
-            options.tls = Some(tls_options);
-        }
-        #[cfg(not(feature = "tls"))]
-        return Err("built without the tls feature".into());
     }
     let [host, port, command, operands @ ..] = rest.as_slice() else {
         return Err("usage: s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]".into());
@@ -272,10 +272,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 .iter()
                 .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let settings = SubscriptionSettings {
-                cycle_ms: 50,
-                ..SubscriptionSettings::default()
-            };
+            let settings = SubscriptionSettings::new().cycle_ms(50);
             let id = client.create_subscription(&items, settings).map_err(e)?;
             let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = seen.clone();
@@ -413,10 +410,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 .iter()
                 .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let settings = SubscriptionSettings {
-                cycle_ms: 50,
-                ..SubscriptionSettings::default()
-            };
+            let settings = SubscriptionSettings::new().cycle_ms(50);
             let id = client.create_subscription(&items, settings).map_err(e)?;
             for _ in 0..count {
                 let n = client
@@ -437,10 +431,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 .iter()
                 .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let settings = SubscriptionSettings {
-                cycle_ms: 50,
-                ..SubscriptionSettings::default()
-            };
+            let settings = SubscriptionSettings::new().cycle_ms(50);
             let old = client.create_subscription(&items, settings).map_err(e)?;
             let wait = Duration::from_secs(10);
             let first = client
@@ -804,7 +795,12 @@ fn acceptance(
         Ok(format!("{} objects", c.program_objects().map_err(e)?.len()))
     });
     run(client, "browse", &mut |c| {
-        tags = c.browse().map_err(e)?;
+        // an S7-1200 on FW V4.1 resets the connection after the first symbolic read
+        let auto_reconnect = c.auto_reconnect();
+        c.set_auto_reconnect(true);
+        let browsed = c.browse();
+        c.set_auto_reconnect(auto_reconnect);
+        tags = browsed.map_err(e)?;
         Ok(format!("{} tags", tags.len()))
     });
     let names: Vec<String> = tags
@@ -847,10 +843,7 @@ fn acceptance(
             .iter()
             .map(|s| SubscriptionItem::from_access_sequence(s).map_err(|e| e.0.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        let settings = SubscriptionSettings {
-            cycle_ms: 100,
-            ..SubscriptionSettings::default()
-        };
+        let settings = SubscriptionSettings::new().cycle_ms(100);
         let id = c.create_subscription(&items, settings).map_err(e)?;
         let first = c.receive_subscription_notification(Some(id), Duration::from_secs(10));
         let deleted = c.delete_subscription(id);

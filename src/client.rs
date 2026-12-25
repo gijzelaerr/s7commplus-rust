@@ -10,7 +10,7 @@ use crate::browse::{self, VarInfo};
 use crate::catalog::{SymbolCatalog, SymbolicTag};
 use crate::cursor::Cursor;
 use crate::device::{self, CpuState, OperatingStateRequest, PlcIdentification};
-use crate::error::{Error, Result};
+use crate::error::{Detail, Error, Result};
 use crate::keyed::{self, FragmentVerifier, LegitimationOutcome, SessionKey};
 use crate::legitimation::{self, LegitimationMode};
 use crate::message::{
@@ -34,7 +34,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::tls::{TlsChannel, TlsOptions};
 
 /// How to connect.
+///
+/// ```
+/// use s7commplus::ConnectOptions;
+/// use std::time::Duration;
+///
+/// let options = ConnectOptions::new()
+///     .timeout(Duration::from_secs(2))
+///     .auto_reconnect(true);
+/// ```
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// The TCP port, 102 on a PLC.
     pub port: u16,
@@ -71,6 +81,86 @@ pub struct ConnectOptions {
     /// Whether a read that finds the connection lost reconnects and runs once more
     /// ([`Client::set_auto_reconnect`]).
     pub auto_reconnect: bool,
+}
+
+impl ConnectOptions {
+    /// The default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`port`](Self::port).
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Sets [`timeout`](Self::timeout), for connecting.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets [`request_timeout`](Self::request_timeout), for each reply.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Runs the session over TLS ([`tls`](Self::tls)).
+    #[cfg(feature = "tls")]
+    pub fn tls(mut self, options: TlsOptions) -> Self {
+        self.tls = Some(options);
+        self
+    }
+
+    /// Sets [`password`](Self::password).
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Sets [`username`](Self::username), for a UMAC login.
+    pub fn username(mut self, username: impl Into<String>) -> Self {
+        self.username = Some(username.into());
+        self
+    }
+
+    /// Sets [`session_key_fingerprint`](Self::session_key_fingerprint).
+    pub fn session_key_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.session_key_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Sets [`session_key_renewal`](Self::session_key_renewal); `None` never renews.
+    pub fn session_key_renewal(mut self, age: impl Into<Option<Duration>>) -> Self {
+        self.session_key_renewal = age.into();
+        self
+    }
+
+    /// Sets [`remote_tsap`](Self::remote_tsap).
+    pub fn remote_tsap(mut self, tsap: impl Into<Vec<u8>>) -> Self {
+        self.remote_tsap = tsap.into();
+        self
+    }
+
+    /// Sets [`max_items_per_request`](Self::max_items_per_request) (0: no limit).
+    pub fn max_items_per_request(mut self, items: usize) -> Self {
+        self.max_items_per_request = items;
+        self
+    }
+
+    /// Sets [`max_request_bytes`](Self::max_request_bytes) (0: no limit).
+    pub fn max_request_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_bytes = bytes;
+        self
+    }
+
+    /// Sets [`auto_reconnect`](Self::auto_reconnect).
+    pub fn auto_reconnect(mut self, enabled: bool) -> Self {
+        self.auto_reconnect = enabled;
+        self
+    }
 }
 
 /// Leaves out the password, which would otherwise end up in logs.
@@ -376,9 +466,9 @@ fn security_key_for(
             Ok(result) => break result,
             Err(session_key::BlobError::Infinity) => continue,
             Err(e) => {
-                return Err(Error::Protocol(format!(
-                    "cannot build the SessionKey blob: {e:?}"
-                )));
+                return Err(Error::Protocol(
+                    format!("cannot build the SessionKey blob: {e}").into(),
+                ));
             }
         }
     };
@@ -418,6 +508,10 @@ impl Client {
     /// candidate, until one is accepted, as s7commplus probes them; pass
     /// `session_key_fingerprint` to name the key instead.
     pub fn connect(host: &str, options: &ConnectOptions) -> Result<Client> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &options.tls {
+            tls.check()?;
+        }
         let failure = match Client::connect_once(host, options) {
             Ok(client) => return Ok(client),
             Err(failure) => failure,
@@ -718,7 +812,7 @@ impl Client {
                 if wanted.is_none() || wanted != given {
                     return Err(Error::Argument(format!(
                         "the SessionKey fingerprint {configured} does not belong to the PLC's key family {family}"
-                    )));
+                    ).into()));
                 }
                 configured.to_string()
             }
@@ -729,7 +823,7 @@ impl Client {
                     "the PLC names only its key family {family}; pass one of its public keys as the SessionKey \
                      fingerprint: {}",
                     family_fingerprints(family).join(", ")
-                )))
+                ).into()))
             }
             (None, None) => {
                 return Err(Error::Argument(
@@ -740,10 +834,11 @@ impl Client {
             }
         };
         let (family, _) = session_key::parse_fingerprint(&fingerprint).ok_or_else(|| {
-            Error::Protocol(format!("malformed public key fingerprint {fingerprint:?}"))
+            Error::Protocol(format!("malformed public key fingerprint {fingerprint:?}").into())
         })?;
-        let public_key = session_key::public_key(&fingerprint)
-            .ok_or_else(|| Error::Protocol(format!("no bundled public key for {fingerprint}")))?;
+        let public_key = session_key::public_key(&fingerprint).ok_or_else(|| {
+            Error::Protocol(format!("no bundled public key for {fingerprint}").into())
+        })?;
         let (key, security_key) = security_key_for(
             family,
             &public_key,
@@ -799,10 +894,13 @@ impl Client {
             other => Error::Decode(other),
         })?;
         if challenge.len() != 20 {
-            return Err(Error::Protocol(format!(
-                "SessionKey renewal returned a {}-byte challenge",
-                challenge.len()
-            )));
+            return Err(Error::Protocol(
+                format!(
+                    "SessionKey renewal returned a {}-byte challenge",
+                    challenge.len()
+                )
+                .into(),
+            ));
         }
         let (key, security_key) = security_key_for(
             current.family,
@@ -894,10 +992,13 @@ impl Client {
             other => Error::Decode(other),
         })?;
         if challenge.len() != 20 {
-            return Err(Error::Protocol(format!(
-                "expected a 20-byte legitimation challenge, got {}",
-                challenge.len()
-            )));
+            return Err(Error::Protocol(
+                format!(
+                    "expected a 20-byte legitimation challenge, got {}",
+                    challenge.len()
+                )
+                .into(),
+            ));
         }
         let blob = loop {
             let built = if key.family == KeyFamily::Plcsim {
@@ -922,9 +1023,9 @@ impl Client {
                 Ok(blob) => break blob,
                 Err(session_key::BlobError::Infinity) => continue,
                 Err(e) => {
-                    return Err(Error::Protocol(format!(
-                        "cannot build the legitimation answer: {e:?}"
-                    )));
+                    return Err(Error::Protocol(
+                        format!("cannot build the legitimation answer: {e}").into(),
+                    ));
                 }
             }
         };
@@ -932,9 +1033,9 @@ impl Client {
         let reply = self.request(function::SET_VAR_SUBSTREAMED, &payload, 4)?;
         match keyed::legitimation_outcome(&self.last_raw_payload, &reply) {
             LegitimationOutcome::Accepted => Ok(()),
-            LegitimationOutcome::WrongPassword(value) => Err(Error::Authentication(format!(
-                "the PLC refused the password (return value 0x{value:016X})"
-            ))),
+            LegitimationOutcome::WrongPassword(value) => Err(Error::Authentication(
+                format!("the PLC refused the password (return value 0x{value:016X})").into(),
+            )),
             LegitimationOutcome::Refused(value) => Err(Error::ReturnValue {
                 what: "legitimation",
                 value,
@@ -993,9 +1094,10 @@ impl Client {
                     }
                     if version != version::V3 {
                         self.connected = false;
-                        return Err(Error::Integrity(format!(
-                            "a SessionKey session received an unsealed V{version} frame"
-                        )));
+                        return Err(Error::Integrity(
+                            format!("a SessionKey session received an unsealed V{version} frame")
+                                .into(),
+                        ));
                     }
                     let mut verifier = FragmentVerifier::new(&key.key);
                     let mut opened = Vec::with_capacity(data.len());
@@ -1041,10 +1143,9 @@ impl Client {
             *events += 1;
             if !message::system_event_skippable(&data) || *events > message::MAX_SYSTEM_EVENTS {
                 self.connected = false;
-                return Err(Error::Protocol(format!(
-                    "the PLC sent a SystemEvent: {}",
-                    hex(&data)
-                )));
+                return Err(Error::Protocol(
+                    format!("the PLC sent a SystemEvent: {}", hex(&data)).into(),
+                ));
             }
             return Ok(None);
         }
@@ -1102,16 +1203,22 @@ impl Client {
             }
             let (header, _) = message::split_response(&data)?;
             if header.sequence != sequence {
-                return Err(Error::Protocol(format!(
-                    "reply sequence {} does not answer request {}",
-                    header.sequence, sequence
-                )));
+                return Err(Error::Protocol(
+                    format!(
+                        "reply sequence {} does not answer request {}",
+                        header.sequence, sequence
+                    )
+                    .into(),
+                ));
             }
             if header.function != expected_function && header.function != function::ERROR {
-                return Err(Error::Protocol(format!(
-                    "reply function 0x{:04x} does not answer 0x{expected_function:04x}",
-                    header.function
-                )));
+                return Err(Error::Protocol(
+                    format!(
+                        "reply function 0x{:04x} does not answer 0x{expected_function:04x}",
+                        header.function
+                    )
+                    .into(),
+                ));
             }
             return Ok((frame_version, data));
         }
@@ -1346,10 +1453,9 @@ impl Client {
         let (address, value) = match mode {
             LegitimationMode::Legacy => {
                 if challenge.len() != 20 {
-                    return Err(Error::Protocol(format!(
-                        "unexpected legacy challenge length {}",
-                        challenge.len()
-                    )));
+                    return Err(Error::Protocol(
+                        format!("unexpected legacy challenge length {}", challenge.len()).into(),
+                    ));
                 }
                 let response = crate::crypto::legacy_response(password, &challenge);
                 let mut value = vec![0x10, datatype::USINT];
@@ -1362,10 +1468,9 @@ impl Client {
                     Error::Tls("the new legitimation needs the TLS 1.3 OMS exporter secret".into())
                 })?;
                 if challenge.len() < 16 {
-                    return Err(Error::Protocol(format!(
-                        "unexpected new-mode challenge length {}",
-                        challenge.len()
-                    )));
+                    return Err(Error::Protocol(
+                        format!("unexpected new-mode challenge length {}", challenge.len()).into(),
+                    ));
                 }
                 let response = crate::crypto::new_response(password, username, &challenge, &secret);
                 // The PLC rolls the key after every attempt.
@@ -1380,9 +1485,9 @@ impl Client {
         let reply = self.request(function::SET_VARIABLE, &payload, 4)?;
         if let Ok(rv) = message::return_value(&reply) {
             if crate::crypto::credentials_refused(rv) {
-                return Err(Error::Authentication(format!(
-                    "the PLC refused the password (return value 0x{rv:016X})"
-                )));
+                return Err(Error::Authentication(
+                    format!("the PLC refused the password (return value 0x{rv:016X})").into(),
+                ));
             }
             if rv != 0 && rv & 0x8000_0000_0000_0000 != 0 {
                 return Err(Error::ReturnValue {
@@ -1393,9 +1498,9 @@ impl Client {
         }
         let level = self.read_protection_level()?;
         if level >= level_before {
-            return Err(Error::Authentication(format!(
-                "protection level unchanged at {level}: the password was refused"
-            )));
+            return Err(Error::Authentication(
+                format!("protection level unchanged at {level}: the password was refused").into(),
+            ));
         }
         Ok(())
     }
@@ -1419,10 +1524,13 @@ impl Client {
         let mut start = 0;
         while start < items.len() {
             if !fits(&items[start..start + 1]) {
-                return Err(Error::Argument(format!(
-                    "item {start} alone needs more than max_request_bytes={}",
-                    self.max_request_bytes
-                )));
+                return Err(Error::Argument(
+                    format!(
+                        "item {start} alone needs more than max_request_bytes={}",
+                        self.max_request_bytes
+                    )
+                    .into(),
+                ));
             }
             let mut end = start + 1;
             while end < items.len() && fits(&items[start..end + 1]) {
@@ -1662,7 +1770,7 @@ impl Client {
         collector.add(&trees);
         collector
             .resolve(max_comments, max_depth)
-            .map_err(|e| Error::Protocol(e.to_string()))
+            .map_err(|e| Error::Protocol(Detail::caused_by(e)))
     }
 
     /// The data blocks of the PLC program.
@@ -1716,11 +1824,13 @@ impl Client {
                             }
                     })
                     .map(|o| o.rid)
-                    .ok_or_else(|| Error::Argument(format!("no {} {block:?}", block_type.name())))?
+                    .ok_or_else(|| {
+                        Error::Argument(format!("no {} {block:?}", block_type.name()).into())
+                    })?
             }
         };
         let trees = self.explore(rid, &block_properties::ATTRIBUTES)?;
-        block_properties::parse(&trees, rid).map_err(|e| Error::Protocol(format!("{e:?}")))
+        block_properties::parse(&trees, rid).map_err(|e| Error::Protocol(Detail::caused_by(e)))
     }
 
     /// The type objects of the type-information container: relation id, vartypes and
@@ -1848,9 +1958,10 @@ impl Client {
 
     /// Every readable tag of the data blocks and process areas: name, access sequence,
     /// software datatype and offsets (s7commplus `browse()`). Some firmware (S7-1200 FW
-    /// V4.1) resets the connection after the first symbolic read of a session; a browse
-    /// step that loses the connection reconnects ([`Client::reconnect`]) and runs again,
-    /// once.
+    /// V4.1) resets the connection after the first symbolic read of a session: turn on
+    /// auto-reconnect ([`Client::set_auto_reconnect`]) for it. Each browse step that loses
+    /// the connection then reconnects and runs again, once; otherwise the browse fails
+    /// with [`Error::Io`].
     pub fn browse(&mut self) -> Result<Vec<VarInfo>> {
         self.retry_read(|this| Ok(this.browse_layout()?.0))
     }
@@ -1901,10 +2012,11 @@ impl Client {
         ))
     }
 
-    /// Runs `op`; when it loses the connection, reconnects and runs it again, once.
+    /// Runs `op`; when auto-reconnect is on and it loses the connection, reconnects and
+    /// runs it again, once.
     fn with_reconnect<T>(&mut self, mut op: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
         match op(self) {
-            Err(Error::Io(_)) => {
+            Err(Error::Io(_)) if self.auto_reconnect && !self.has_subscriptions() => {
                 let result = self.reconnect();
                 // counts as an automatic attempt, so an auto-reconnecting browse does
                 // not try again at once
@@ -1998,15 +2110,19 @@ impl Client {
         result
     }
 
+    /// Whether data or alarm subscriptions depend on the session, or wait to be restored.
+    fn has_subscriptions(&self) -> bool {
+        !self.subscriptions.ids().is_empty()
+            || !self.lost_subscriptions.is_empty()
+            || !self.alarm_subscriptions.is_empty()
+    }
+
     /// Reconnects for the retry of an auto-reconnecting read, or gives back why not.
     fn recover_dropped_connection(&mut self, lost: Error) -> Result<()> {
         if self.closed && !self.connected {
             return Err(lost);
         }
-        if !self.subscriptions.ids().is_empty()
-            || !self.lost_subscriptions.is_empty()
-            || !self.alarm_subscriptions.is_empty()
-        {
+        if self.has_subscriptions() {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "connection lost while data or alarm subscriptions depend on the session; \
@@ -2073,7 +2189,8 @@ impl Client {
     /// Browses the PLC again and replaces the tag catalog.
     pub fn refresh_tag_catalog(&mut self) -> Result<&SymbolCatalog> {
         let (variables, signature, times) = self.browse_layout()?;
-        let catalog = SymbolCatalog::from_browse(&variables).map_err(Error::Protocol)?;
+        let catalog =
+            SymbolCatalog::from_browse(&variables).map_err(|e| Error::Protocol(e.into()))?;
         self.block_signature = Some(signature);
         self.type_info_times = times;
         let unanswered = &self.type_info_unanswered;
@@ -2175,7 +2292,7 @@ impl Client {
         self.catalog()?
             .resolve(name)
             .cloned()
-            .ok_or_else(|| Error::Argument(format!("Unknown symbolic tag: {name:?}")))
+            .ok_or_else(|| Error::Argument(format!("Unknown symbolic tag: {name:?}").into()))
     }
 
     /// Reads tags by name: one result per name, in order, its raw bytes or the PLC's
@@ -2217,7 +2334,7 @@ impl Client {
             let tag = self.resolve_tag(name)?;
             let value = tag
                 .write_value(raw)
-                .map_err(|e| Error::Argument(format!("{name:?}: {e}")))?;
+                .map_err(|e| Error::Argument(Detail::with_source(format!("{name:?}: {e}"), e)))?;
             writes.push((tag.address(), value));
         }
         self.write_multi(&writes)
@@ -2244,9 +2361,9 @@ impl Client {
                 let members: Vec<SymbolicTag> =
                     catalog.members(name).into_iter().cloned().collect();
                 if members.is_empty() {
-                    return Err(Error::Argument(format!(
-                        "Unknown symbolic tag, struct or array: {name:?}"
-                    )));
+                    return Err(Error::Argument(
+                        format!("Unknown symbolic tag, struct or array: {name:?}").into(),
+                    ));
                 }
                 Ok((name.to_string(), false, members))
             })
@@ -2288,7 +2405,8 @@ impl Client {
                 out.push(if leaf {
                     leaves.remove(0).1
                 } else {
-                    values::assemble(&name, leaves).map_err(|e| Error::Protocol(e.to_string()))?
+                    values::assemble(&name, leaves)
+                        .map_err(|e| Error::Protocol(Detail::caused_by(e)))?
                 });
             }
             Ok(out)
@@ -2316,25 +2434,29 @@ impl Client {
             } else {
                 let leaf_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
                 values::split(&name, value, &leaf_names)
-                    .map_err(|e| Error::Argument(e.to_string()))?
+                    .map_err(|e| Error::Argument(Detail::caused_by(e)))?
             };
             if leaf_values.is_empty() {
-                return Err(Error::Argument(format!("Nothing to write for {name:?}")));
+                return Err(Error::Argument(
+                    format!("Nothing to write for {name:?}").into(),
+                ));
             }
             for (leaf_name, leaf_value) in leaf_values {
                 if writes.iter().any(|(n, _, _)| *n == leaf_name) {
-                    return Err(Error::Argument(format!("{leaf_name:?} is written twice")));
+                    return Err(Error::Argument(
+                        format!("{leaf_name:?} is written twice").into(),
+                    ));
                 }
                 let tag = tags
                     .iter()
                     .find(|t| t.name == leaf_name)
                     .expect("split returns only the given leaf names");
-                let raw = tag
-                    .encode_value(&leaf_value)
-                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
-                let pvalue = tag
-                    .write_value(&raw)
-                    .map_err(|e| Error::Argument(format!("{leaf_name:?}: {e}")))?;
+                let raw = tag.encode_value(&leaf_value).map_err(|e| {
+                    Error::Argument(Detail::with_source(format!("{leaf_name:?}: {e}"), e))
+                })?;
+                let pvalue = tag.write_value(&raw).map_err(|e| {
+                    Error::Argument(Detail::with_source(format!("{leaf_name:?}: {e}"), e))
+                })?;
                 writes.push((leaf_name, tag.address(), pvalue));
             }
         }
@@ -2387,9 +2509,10 @@ impl Client {
             OperatingStateRequest::Stop => CpuState::Stop,
             OperatingStateRequest::Run => CpuState::Run,
             _ => {
-                return Err(Error::Argument(format!(
-                    "{state:?} has not been validated on a PLC; only Stop and Run are"
-                )));
+                return Err(Error::Argument(
+                    format!("{state:?} has not been validated on a PLC; only Stop and Run are")
+                        .into(),
+                ));
             }
         };
         let reports_state = timeout.is_some() && self.get_cpu_state()? != CpuState::Unknown;
@@ -2478,7 +2601,7 @@ impl Client {
 }
 
 fn argument(e: subscription::InvalidArgument) -> Error {
-    Error::Argument(e.0.into())
+    Error::Argument(Detail::caused_by(e))
 }
 
 /// Subscriptions and alarms.
@@ -2576,7 +2699,7 @@ impl Client {
             return Err(Error::Argument(format!(
                 "subscription request is {frame} bytes, over max_request_bytes={}; use create_subscriptions",
                 self.max_request_bytes
-            )));
+            ).into()));
         }
         let reply = self.request(function::CREATE_OBJECT, &payload, tail)?;
         let (return_value, object_ids) = subscription::created_objects(&reply)?;
@@ -2621,9 +2744,9 @@ impl Client {
     /// Deletes one data subscription; the others keep delivering.
     pub fn delete_subscription(&mut self, subscription_id: u32) -> Result<()> {
         if !self.subscriptions.contains(subscription_id) {
-            return Err(Error::Argument(format!(
-                "unknown subscription {subscription_id:#x}"
-            )));
+            return Err(Error::Argument(
+                format!("unknown subscription {subscription_id:#x}").into(),
+            ));
         }
         let payload = subscription::delete_object_payload(subscription_id, self.qualifier_form());
         self.request(function::DELETE_OBJECT, &payload, 4)?;
@@ -2712,9 +2835,9 @@ impl Client {
         callback: impl FnMut(&SubscriptionNotification) + Send + 'static,
     ) -> Result<u64> {
         if !self.subscriptions.contains(subscription_id) {
-            return Err(Error::Argument(format!(
-                "Unknown subscription: {subscription_id:#x}"
-            )));
+            return Err(Error::Argument(
+                format!("Unknown subscription: {subscription_id:#x}").into(),
+            ));
         }
         self.next_callback_id += 1;
         self.subscription_callbacks
@@ -2817,9 +2940,9 @@ impl Client {
     /// Deletes an alarm subscription; its queued notifications are dropped.
     pub fn delete_alarm_subscription(&mut self, subscription_id: u32) -> Result<()> {
         if !self.alarm_subscriptions.contains(&subscription_id) {
-            return Err(Error::Argument(format!(
-                "unknown alarm subscription {subscription_id:#x}"
-            )));
+            return Err(Error::Argument(
+                format!("unknown alarm subscription {subscription_id:#x}").into(),
+            ));
         }
         let payload = subscription::delete_object_payload(subscription_id, self.qualifier_form());
         self.request(function::DELETE_OBJECT, &payload, 4)?;

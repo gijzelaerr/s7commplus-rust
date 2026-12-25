@@ -31,14 +31,9 @@
 //! use s7commplus::tls::TlsOptions;
 //! use s7commplus::{Client, ConnectOptions};
 //!
-//! let options = ConnectOptions {
-//!     tls: Some(TlsOptions {
-//!         certificate_sha256: Some([0; 32]), // the PLC certificate's SHA-256
-//!         ..TlsOptions::default()
-//!     }),
-//!     password: Some("secret".into()),
-//!     ..ConnectOptions::default()
-//! };
+//! let options = ConnectOptions::new()
+//!     .tls(TlsOptions::new().certificate_sha256([0; 32])) // the PLC certificate's SHA-256
+//!     .password("secret");
 //! let mut client = Client::connect("192.168.0.10", &options)?;
 //! # Ok::<(), s7commplus::Error>(())
 //! ```
@@ -153,6 +148,7 @@ pub use error::Error;
 
 /// Why a decoder refused its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// The input ends inside the value.
     Truncated,
@@ -183,5 +179,4 @@ impl core::fmt::Display for DecodeError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}

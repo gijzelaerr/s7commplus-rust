@@ -401,6 +401,16 @@ def tls_checks(directory: str) -> None:
             wrong.returncode != 0 and "pinned" in wrong.stderr,
             f"TLS: a wrong pin is refused: {wrong.stderr.strip()!r}",
         )
+        unchecked = cli(server.port, "info", flags=("--tls",))
+        expect(
+            unchecked.returncode != 0 and "--tls-pin" in unchecked.stderr,
+            f"TLS: refused without a way to check the certificate: {unchecked.stderr.strip()!r}",
+        )
+        insecure = cli(server.port, "info", flags=("--tls-insecure",))
+        expect(
+            insecure.returncode == 0 and "tls true" in insecure.stdout,
+            f"TLS: --tls-insecure accepts any certificate: {insecure.stderr.strip()!r}",
+        )
         key_log = os.path.join(directory, "keys.log")
         logged = subprocess.run(
             [

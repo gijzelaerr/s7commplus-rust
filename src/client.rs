@@ -1669,6 +1669,17 @@ impl Client {
         Ok(results)
     }
 
+    /// The bytes of a value, which must be the `size` that was asked for.
+    fn sized_bytes(value: Value, size: u32) -> Result<Vec<u8>> {
+        let data = Self::bytes_of(value)?;
+        if data.len() as u64 != u64::from(size) {
+            return Err(Error::Protocol(
+                format!("the PLC returned {} bytes for a read of {size}", data.len()).into(),
+            ));
+        }
+        Ok(data)
+    }
+
     fn bytes_of(value: Value) -> Result<Vec<u8>> {
         match value {
             Value::Scalar(PValue::Blob { data, .. } | PValue::TypedBlob { data, .. }) => Ok(data),
@@ -1679,7 +1690,7 @@ impl Client {
 
     /// Reads `size` bytes at `start` of data block `db`.
     pub fn db_read(&mut self, db: u16, start: u32, size: u32) -> Result<Vec<u8>> {
-        self.retry_read(|this| this.read_bytes(ItemAddress::db(db, start, size)))
+        self.retry_read(|this| this.read_bytes(ItemAddress::db(db, start, size), size))
     }
 
     /// Reads several data-block ranges; each result is the bytes or the PLC error.
@@ -1694,8 +1705,9 @@ impl Client {
                 .collect();
             this.read_multi(&addresses)?
                 .into_iter()
-                .map(|r| match r {
-                    Ok(v) => Self::bytes_of(v).map(Ok),
+                .zip(ranges)
+                .map(|(r, range)| match r {
+                    Ok(v) => Self::sized_bytes(v, range.size).map(Ok),
                     Err(code) => Ok(Err(code)),
                 })
                 .collect()
@@ -1730,7 +1742,7 @@ impl Client {
     /// Reads `size` bytes of the inputs (I), outputs (Q) or markers (M): access area
     /// [`ids::NATIVE_THE_I_AREA`], [`ids::NATIVE_THE_Q_AREA`] or [`ids::NATIVE_THE_M_AREA`].
     pub fn area_read(&mut self, area: u32, start: u32, size: u32) -> Result<Vec<u8>> {
-        self.retry_read(|this| this.read_bytes(ItemAddress::area(area, start, size)))
+        self.retry_read(|this| this.read_bytes(ItemAddress::area(area, start, size), size))
     }
 
     /// Writes bytes to the inputs, outputs or markers.
@@ -1738,9 +1750,9 @@ impl Client {
         self.write_bytes(ItemAddress::area(area, start, data.len() as u32), data)
     }
 
-    fn read_bytes(&mut self, address: ItemAddress) -> Result<Vec<u8>> {
+    fn read_bytes(&mut self, address: ItemAddress, size: u32) -> Result<Vec<u8>> {
         match self.read_multi(&[address])?.pop() {
-            Some(Ok(value)) => Self::bytes_of(value),
+            Some(Ok(value)) => Self::sized_bytes(value, size),
             Some(Err(code)) => Err(Error::Item(code)),
             None => Err(Error::Protocol("read returned no result".into())),
         }
@@ -3085,6 +3097,23 @@ mod names_s7_1500_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_of_another_size_than_asked_for_is_refused() {
+        let four = || {
+            Value::Scalar(PValue::Blob {
+                root: 0,
+                data: vec![1, 2, 3, 4],
+            })
+        };
+        assert_eq!(Client::sized_bytes(four(), 4).unwrap(), [1, 2, 3, 4]);
+        for size in [0, 3, 5] {
+            assert!(matches!(
+                Client::sized_bytes(four(), size),
+                Err(Error::Protocol(_))
+            ));
+        }
+    }
 
     #[test]
     fn waiting_subscriptions_with_the_same_old_id_stay_apart() {

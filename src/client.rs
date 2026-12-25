@@ -1099,7 +1099,7 @@ impl Client {
                                 .into(),
                         ));
                     }
-                    let mut verifier = FragmentVerifier::new(&key.key);
+                    let mut verifier = FragmentVerifier::new(&key.key, key.family);
                     let mut opened = Vec::with_capacity(data.len());
                     let mut start = 0;
                     for length in fragments {

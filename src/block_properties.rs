@@ -143,12 +143,26 @@ pub struct BlockProperties {
 
 /// Why a reply holds no properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PropertiesError {
     /// The reply holds no object with the block's RID.
     NoObject(u32),
     /// The reply ends inside the object.
     Truncated,
 }
+
+impl core::fmt::Display for PropertiesError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PropertiesError::NoObject(rid) => {
+                write!(f, "the reply holds no object with RID {rid:#010x}")
+            }
+            PropertiesError::Truncated => f.write_str("the reply ends inside the object"),
+        }
+    }
+}
+
+impl core::error::Error for PropertiesError {}
 
 /// An object's attributes, each id with its value.
 type Attributes<'a> = Vec<(u32, &'a Value)>;

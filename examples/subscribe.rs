@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .find(|tag| &tag.name == name)
         .ok_or("no such tag")?;
-    let item = SubscriptionItem::from_access_sequence(&tag.access_sequence).map_err(|e| e.0)?;
+    let item = SubscriptionItem::from_access_sequence(&tag.access_sequence)?;
     let id = client.create_subscription(&[item], SubscriptionSettings::default())?;
     for notification in client.subscription_notifications(id, Duration::from_secs(30), Some(10)) {
         let notification = notification?;

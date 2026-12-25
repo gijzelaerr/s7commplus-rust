@@ -90,18 +90,13 @@ impl Stress {
 /// The options of the session STRESS_SESSION names: plain, sessionkey or tls:SHA256.
 fn options(port: u16) -> ConnectOptions {
     let session = std::env::var("STRESS_SESSION").unwrap_or_default();
-    let mut options = ConnectOptions {
-        port,
-        timeout: Duration::from_secs(2),
-        request_timeout: Duration::from_millis(500),
-        ..ConnectOptions::default()
-    };
+    let mut options = ConnectOptions::new()
+        .port(port)
+        .timeout(Duration::from_secs(2))
+        .request_timeout(Duration::from_millis(500));
     if let Some(hex) = session.strip_prefix("tls:") {
         let byte = |i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("SHA-256");
-        options.tls = Some(TlsOptions {
-            certificate_sha256: Some(std::array::from_fn(byte)),
-            ..TlsOptions::default()
-        });
+        options = options.tls(TlsOptions::new().certificate_sha256(std::array::from_fn(byte)));
     } else if session == "sessionkey" {
         options.test_key2 = Some(std::array::from_fn(|i| 100 + i as u8));
     }

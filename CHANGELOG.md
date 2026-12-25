@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+Breaking changes, for 0.3.0:
+
+- Options are built with setters, so that new ones no longer break callers.
+  *Upgrade note:* replace `ConnectOptions { password: Some("secret".into()), ..Default::default() }`
+  by `ConnectOptions::new().password("secret")`, and the same for `TlsOptions` and
+  `SubscriptionSettings`. The fields can still be read, and set on a `mut` value.
+- The error enums (`Error`, `DecodeError`, `ValueError`, `CommentsError`, `PropertiesError` and both
+  `BlobError`s) can get new variants. *Upgrade note:* a `match` on them needs a `_` arm, and
+  one on `Error::ReturnValue { what, value }` needs `..`.
+- `Error::source` gives the error behind a failure (`std::io::Error`, `DecodeError`, `ValueError`,
+  `rustls::Error`), and every error type of the crate implements `core::error::Error`.
+  *Upgrade note:* `Error::Protocol`, `Authentication`, `Tls`, `Integrity` and `Argument` hold an
+  `error::Detail` instead of a `String`; it displays the same text, also from `message()`.
+- TLS refuses to connect without `TlsOptions::ca` or `certificate_sha256`; before, it accepted any
+  certificate. *Upgrade note:* set one of them. To accept any certificate anyway, for example to read the
+  one to pin with `Client::peer_certificate_sha256`, set `accept_any_certificate(true)`. The CLI's `--tls`
+  is now `--tls-insecure`.
+- `Client::browse` and `refresh_tag_catalog`, and with them the first access by name, no longer
+  reconnect by themselves when the connection is lost. *Upgrade note:* an S7-1200 on FW V4.1 resets the
+  connection after the first symbolic read of a session; use `auto_reconnect(true)` for it.
+  As for other reads, that does not reconnect while subscriptions depend on the session.
+
+Fixes:
+
 - The `Debug` output of `ConnectOptions` no longer shows the password.
 - A connection or TLS session that the PLC closes is always `Error::Io`, so auto-reconnect works;
   a closed TLS session, and one found closed during a wait for a notification, was

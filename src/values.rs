@@ -71,6 +71,7 @@ pub enum TagValue {
 
 /// Why a value cannot be written to a tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValueError {
     /// The value has the wrong kind for the tag.
     Type(String),
@@ -85,6 +86,8 @@ impl core::fmt::Display for ValueError {
         }
     }
 }
+
+impl core::error::Error for ValueError {}
 
 const STRING_MAX: u32 = 254;
 const WSTRING_MAX: u32 = 16382;

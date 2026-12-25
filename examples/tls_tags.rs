@@ -15,14 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&pin[i..i + 2], 16))
         .collect::<Result<_, _>>()?;
-    let options = ConnectOptions {
-        tls: Some(TlsOptions {
-            certificate_sha256: Some(pin.try_into().map_err(|_| "the pin is 32 bytes")?),
-            ..TlsOptions::default()
-        }),
-        password: Some(password.clone()),
-        ..ConnectOptions::default()
-    };
+    let pin = pin.try_into().map_err(|_| "the pin is 32 bytes")?;
+    let options = ConnectOptions::new()
+        .tls(TlsOptions::new().certificate_sha256(pin))
+        .password(password);
     let mut client = Client::connect(host, &options)?;
     for tag in client.browse()? {
         match client.read_value(&tag.name) {

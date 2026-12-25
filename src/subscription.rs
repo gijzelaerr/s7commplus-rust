@@ -42,6 +42,14 @@ pub const FIRST_RELATION_ID: u32 = 0x7fff_c001;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidArgument(pub &'static str);
 
+impl core::fmt::Display for InvalidArgument {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl core::error::Error for InvalidArgument {}
+
 /// One variable of a subscription: an access area and its LID path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionItem {
@@ -231,7 +239,14 @@ pub fn decode_reference_list(
 }
 
 /// The settings of a data subscription.
+///
+/// ```
+/// use s7commplus::subscription::SubscriptionSettings;
+///
+/// let settings = SubscriptionSettings::new().cycle_ms(50);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubscriptionSettings {
     /// Sampling cycle in milliseconds.
     pub cycle_ms: u32,
@@ -241,6 +256,37 @@ pub struct SubscriptionSettings {
     pub credit_step: u8,
     /// Notifications buffered per subscription.
     pub queue_size: usize,
+}
+
+impl SubscriptionSettings {
+    /// The default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`cycle_ms`](Self::cycle_ms).
+    pub fn cycle_ms(mut self, cycle_ms: u32) -> Self {
+        self.cycle_ms = cycle_ms;
+        self
+    }
+
+    /// Sets [`credit_limit`](Self::credit_limit).
+    pub fn credit_limit(mut self, limit: i16) -> Self {
+        self.credit_limit = limit;
+        self
+    }
+
+    /// Sets [`credit_step`](Self::credit_step).
+    pub fn credit_step(mut self, step: u8) -> Self {
+        self.credit_step = step;
+        self
+    }
+
+    /// Sets [`queue_size`](Self::queue_size).
+    pub fn queue_size(mut self, size: usize) -> Self {
+        self.queue_size = size;
+        self
+    }
 }
 
 impl Default for SubscriptionSettings {

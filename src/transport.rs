@@ -41,9 +41,9 @@ pub fn connection_request(remote_tsap: &[u8]) -> Vec<u8> {
 fn tpkt(payload: &[u8]) -> Result<Vec<u8>> {
     let length = payload.len() + 4;
     if !(7..=65535).contains(&length) {
-        return Err(Error::Argument(format!(
-            "TPKT length {length} out of range"
-        )));
+        return Err(Error::Argument(
+            format!("TPKT length {length} out of range").into(),
+        ));
     }
     let mut out = vec![3, 0];
     out.extend_from_slice(&(length as u16).to_be_bytes());
@@ -67,7 +67,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     }
     Err(match failure {
         Some(e) => e.into(),
-        None => Error::Argument(format!("cannot resolve {host}")),
+        None => Error::Argument(format!("cannot resolve {host}").into()),
     })
 }
 
@@ -204,10 +204,9 @@ impl IsoConnection {
         let mut header = [0u8; 4];
         self.read_exact(&mut header)?;
         if header[0] != 3 {
-            return Err(Error::Protocol(format!(
-                "invalid TPKT version {}",
-                header[0]
-            )));
+            return Err(Error::Protocol(
+                format!("invalid TPKT version {}", header[0]).into(),
+            ));
         }
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         if length < 7 {

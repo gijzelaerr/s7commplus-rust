@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-25)
 
-Breaking changes, for 0.3.0:
+Breaking changes:
 
 - Options are built with setters, so that new ones no longer break callers.
   *Upgrade note:* replace `ConnectOptions { password: Some("secret".into()), ..Default::default() }`

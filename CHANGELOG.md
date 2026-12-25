@@ -50,6 +50,8 @@ Fixes:
   5 to 7 times as fast from two S7-1500s and 2.6 times from an S7-1200.
   `ConnectOptions::max_parallel` changes the number; 1 is the old behaviour. Writes still go one at
   a time.
+- A read of a byte range whose answer is not the size that was asked for fails with `Error::Protocol`
+  instead of returning the bytes.
 
 ## 0.2.0 (2026-12-23)
 

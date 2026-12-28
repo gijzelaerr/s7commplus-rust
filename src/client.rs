@@ -74,6 +74,10 @@ pub struct ConnectOptions {
     pub session_key_renewal: Option<Duration>,
     /// The called TSAP: `SIMATIC-ROOT-HMI` (default), `SIMATIC-ROOT-ES` or similar.
     pub remote_tsap: Vec<u8>,
+    /// The ServerSession.Role to ask the PLC for. `None` (default) sends none. 2 is what an
+    /// HMI sends; 1 is what TIA Portal sends, and with it an S7-1200 was reported to
+    /// refuse the client while TIA Portal is online.
+    pub session_role: Option<u32>,
     /// Most items one multi-item read or write request carries (0: no limit).
     pub max_items_per_request: usize,
     /// Largest request frame a multi-item read or write sends (0: no limit).
@@ -147,6 +151,12 @@ impl ConnectOptions {
         self
     }
 
+    /// Sets [`session_role`](Self::session_role).
+    pub fn session_role(mut self, role: u32) -> Self {
+        self.session_role = Some(role);
+        self
+    }
+
     /// Sets [`max_items_per_request`](Self::max_items_per_request) (0: no limit).
     pub fn max_items_per_request(mut self, items: usize) -> Self {
         self.max_items_per_request = items;
@@ -186,6 +196,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("session_key_fingerprint", &self.session_key_fingerprint)
             .field("session_key_renewal", &self.session_key_renewal)
             .field("remote_tsap", &self.remote_tsap)
+            .field("session_role", &self.session_role)
             .field("max_items_per_request", &self.max_items_per_request)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_parallel", &self.max_parallel)
@@ -208,6 +219,7 @@ impl Default for ConnectOptions {
             test_key2: None,
             session_key_renewal: Some(Duration::from_secs(25 * 60)),
             remote_tsap: REMOTE_TSAP.to_vec(),
+            session_role: None,
             max_items_per_request: 50,
             max_request_bytes: 900,
             max_parallel: 8,
@@ -671,7 +683,7 @@ impl Client {
             ids::NULL_SERVER_SESSION,
             0x36,
         );
-        request.extend_from_slice(&message::create_object_payload());
+        request.extend_from_slice(&message::create_object_payload(options.session_role));
         self.send_frame(&message::encode_frame(version::V1, &request))?;
         self.iso.set_timeout(remaining())?;
         let (frame_version, data) = self.receive_reply(function::CREATE_OBJECT, sequence)?;

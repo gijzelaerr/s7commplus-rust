@@ -726,8 +726,8 @@ fn wstring_attribute(out: &mut Vec<u8>, id: u32, text: &str) {
 }
 
 /// The CreateObject payload that opens a session: the ServerSession object tree the
-/// Python client sends.
-pub fn create_object_payload() -> Vec<u8> {
+/// Python client sends. `role` is the ServerSession.Role to ask for, when any.
+pub fn create_object_payload(role: Option<u32>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&ids::SERVER_SESSION_CONTAINER.to_be_bytes());
     PValue::UDInt(0).encode(&mut out);
@@ -746,7 +746,10 @@ pub fn create_object_payload() -> Vec<u8> {
     wstring_attribute(&mut out, 296, client);
     wstring_attribute(&mut out, 297, "");
     wstring_attribute(&mut out, 298, client);
-    Item::Attribute(299, Value::Scalar(PValue::UDInt(1))).encode(&mut out);
+    if let Some(role) = role {
+        Item::Attribute(ids::SERVER_SESSION_ROLE, Value::Scalar(PValue::UDInt(role)))
+            .encode(&mut out);
+    }
     Item::Attribute(
         ids::SERVER_SESSION_CLIENT_RID,
         Value::Scalar(PValue::Rid(0x80c3_c901)),
@@ -956,6 +959,21 @@ pub fn decode_object(cursor: &mut Cursor) -> Result<Vec<Item>, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_object_asks_for_a_role_only_when_given_one() {
+        let role = |payload: &[u8]| {
+            payload
+                .windows(6)
+                .find(|w| w.starts_with(&[0xa3, 0x82, 0x2b]))
+                .map(|w| w.to_vec())
+        };
+        assert_eq!(role(&create_object_payload(None)), None);
+        assert_eq!(
+            role(&create_object_payload(Some(2))),
+            Some(alloc::vec![0xa3, 0x82, 0x2b, 0x00, 0x04, 0x02])
+        );
+    }
 
     #[test]
     fn assembles_fragments() {

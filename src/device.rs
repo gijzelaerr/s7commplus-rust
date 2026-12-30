@@ -167,7 +167,7 @@ pub fn clock_from_reply(payload: &[u8]) -> Result<u64, DecodeError> {
 }
 
 /// What a CPU reports about itself in its I&M records and module name; `None` for
-/// a read the PLC refused (s7commplus `PlcIdentification`).
+/// a read the PLC refused or answered with an empty record (s7commplus `PlcIdentification`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlcIdentification {
     pub order_number: Option<String>,
@@ -233,7 +233,8 @@ fn check_record(record: &[u8], block_type: u16, size: usize) -> Result<(), Decod
 }
 
 /// Adds one identification reply (keyed as in [`identification_reads`]) to `into`.
-/// A refused read is skipped; a malformed one is an error.
+/// A refused read is skipped, and so is an empty I&M1 to I&M3 record, which a CPU
+/// with no project loaded returns; a malformed one is an error.
 pub fn add_identification_reply(
     into: &mut PlcIdentification,
     key: u32,
@@ -262,6 +263,9 @@ pub fn add_identification_reply(
             });
         }
     };
+    if record.is_empty() && key != IM0_DATA {
+        return Ok(());
+    }
     add_identification_record(into, key, &record)
 }
 

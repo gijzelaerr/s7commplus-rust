@@ -74,3 +74,24 @@ fn refused_and_malformed_identification_replies() {
         let _ = add_identification_reply(&mut id, 3753, &unhex("000014000a0020")[..n]);
     }
 }
+
+/// The replies of a CPU 1214C (firmware V4.7.3) with no project loaded
+/// (gijzelaerr/s7commplus-python#352).
+#[test]
+fn empty_im1_to_im3_records_are_skipped() {
+    let mut id = PlcIdentification::default();
+    for (key, reply) in [
+        (4063, "0000001400000900000000"),
+        (4064, "0000001400000b00000000"),
+        (4065, "0000001400000d00000000"),
+    ] {
+        add_identification_reply(&mut id, key, &unhex(reply)).unwrap();
+        // A record of one byte is still an error.
+        assert!(
+            add_identification_reply(&mut id, key, &unhex("000000140001000900000000")).is_err()
+        );
+    }
+    assert_eq!(id, PlcIdentification::default());
+    // So is an empty I&M0 record.
+    assert!(add_identification_reply(&mut id, 3753, &unhex("0000001400000900000000")).is_err());
+}

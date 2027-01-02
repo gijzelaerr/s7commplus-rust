@@ -27,6 +27,8 @@
 - Alarm texts of system diagnostics alarms, such as `@3W%d@`, are filled in, and `%x` shows a negative integer as the
   unsigned number of its bytes.
 - An array with the flags 0x20 is read, as an S7-1500 sends its project languages.
+- `browse` reads the type information of all data blocks in one request per 50
+  blocks, where it sent a request for each.
 
 ## 0.3.0 (2026-12-25)
 

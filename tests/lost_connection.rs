@@ -28,6 +28,9 @@ const BROWSE_REPLIES: [&str; 3] = [
     "030000c002f080720100b132000004bb000000050000a10000021984163000a38169001500a192000001837f2000a38169001500a38308000c80000003a38314000400a3841100058ca1cea58fb7f48000a38b5e000404a38b5f000801a384630017000006068c070004048c080004008c0900040400a3831a00058ca1cea58fb7f48000a3831c000b0001a3831d000400ab0014020000800900000000000000078ac008000000000000ac00070576616c7565000000a2a20000000072010000",
 ];
 
+/// A read that the PLC refused as a whole.
+const REFUSAL: &str = "0300001d02f0807201000e320000054c00000003001100000072010000";
+
 /// `reply` with another sequence number.
 fn numbered(reply: &str, sequence: u8) -> Vec<u8> {
     let mut reply = unhex(reply);
@@ -191,6 +194,47 @@ fn a_browse_reconnects_only_with_auto_reconnect() {
     assert_eq!(client.connection_generation(), 1);
 }
 
+/// The data blocks DB1 and DB2, and a read of the type-info RID of both that the PLC answers
+/// for DB1 and refuses for DB2, as for a data block in load memory only.
+const TWO_BLOCKS: &str = "0300008602f0807201007732000004bb000000030000a10000000393580000a381690015140050004c004300500072006f006700720061006da18a0e0001940e0000a38169001506004400420031a39359000401a30200048800a2a18a0e0002940e0000a38169001506004400420032a39359000402a30200048800a2a20000000072010000";
+const TWO_TYPE_INFOS: &str =
+    "0300002602f08072010017320000054c00000004000001001292000001000211000072010000";
+
+fn browse_names(replies_after_setup: Vec<Vec<u8>>) -> Vec<String> {
+    let mut all = replies(4);
+    all.extend(replies_after_setup);
+    let port = serve(vec![(all, false)]);
+    let mut client = Client::connect("127.0.0.1", &options(port)).unwrap();
+    client
+        .browse()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect()
+}
+
+#[test]
+fn a_browse_asks_for_all_data_blocks_in_one_request() {
+    let names = browse_names(vec![
+        unhex(TWO_BLOCKS),
+        unhex(TWO_TYPE_INFOS),
+        unhex(BROWSE_REPLIES[2]),
+    ]);
+    assert_eq!(names, ["DB1.value"]);
+}
+
+#[test]
+fn a_browse_asks_for_each_data_block_when_the_plc_refuses_the_request() {
+    let names = browse_names(vec![
+        unhex(TWO_BLOCKS),
+        numbered(REFUSAL, 4),
+        numbered(BROWSE_REPLIES[1], 5),
+        numbered(REFUSAL, 6),
+        numbered(BROWSE_REPLIES[2], 7),
+    ]);
+    assert_eq!(names, ["DB1.value"]);
+}
+
 #[test]
 fn an_error_gives_its_cause() {
     use s7commplus::values::{TagValue, ValueError};
@@ -288,8 +332,7 @@ fn a_large_read_sends_at_most_max_parallel_requests_ahead() {
 fn a_refused_request_leaves_the_session_usable() {
     let (port, server) = serve_script(|stream| {
         assert!(read_tpkt(stream) && read_tpkt(stream));
-        let refusal = "0300001d02f0807201000e320000054c00000003001100000072010000";
-        stream.write_all(&numbered(refusal, 3)).unwrap();
+        stream.write_all(&numbered(REFUSAL, 3)).unwrap();
         stream.write_all(&value(4, 11)).unwrap();
         assert!(read_tpkt(stream));
         stream.write_all(&value(5, 12)).unwrap();

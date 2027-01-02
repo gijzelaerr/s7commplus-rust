@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2027-01-02)
 
 - The client asks the PLC for no ServerSession.Role. It asked for role 1, which TIA Portal uses, and
   an S7-1200 was reported to refuse one of the two while the other is connected
@@ -19,7 +19,8 @@
     and priority of an alarm. `read_alarms_with` and `AlarmNotification::alarms_with` fill in the texts of text lists.
   - `program_structure` reads the folders the blocks are in.
   - `traces`, `stored_traces`, `create_trace`, `set_trace_enabled`, `delete_trace` and `delete_stored_trace`, and
-    `create_block_watch`, `receive_block_watch_result` and `delete_block_watch`. Installing jobs was never run on a PLC.
+    `create_block_watch`, `receive_block_watch_result` and `delete_block_watch`.
+    Installing these jobs, and loading a snapshot with this library, has run on the emulator only, never on a PLC.
   - `s7commplus-cli` has commands for all of them, and `--session-role`.
 
   *Upgrade note:* `VarInfo`, `SymbolicTag`, `ProgramObject` and `BlockProperties` have a new field, which code that

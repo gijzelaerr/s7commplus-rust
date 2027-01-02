@@ -2022,24 +2022,45 @@ fn collect_datablocks(items: &[Item], out: &mut Vec<DataBlock>) {
     }
 }
 
+/// The type-info RID in a data block's LID 1.
+fn type_info_rid_of(value: std::result::Result<Value, u64>) -> Option<u32> {
+    let raw = value.ok()?.raw_bytes();
+    Some(u32::from_be_bytes(raw.get(..4)?.try_into().ok()?))
+}
+
+/// Whether a failed read of a type-info RID fails the browse, rather than skip the block.
+fn ends_browse(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Io(_) | Error::Timeout | Error::NotConnected | Error::Protocol(_) | Error::Tls(_)
+    )
+}
+
 /// Symbolic browse.
 impl Client {
-    /// The type-info RID of a data block, from a read of its LID 1; `None` when the
-    /// block has no readable value (a load-memory-only DB).
-    fn type_info_rid(&mut self, block_rid: u32) -> Result<Option<u32>> {
-        match self.read_symbolic(block_rid, &[1]) {
-            Ok(value) => {
-                let raw = value.raw_bytes();
-                Ok((raw.len() >= 4).then(|| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+    /// The type-info RID of each data block, from one read of their LIDs 1; `None` for a
+    /// block that has no readable value (a load-memory-only DB).
+    fn type_info_rids(&mut self, block_rids: &[u32]) -> Result<Vec<Option<u32>>> {
+        let addresses: Vec<_> = block_rids
+            .iter()
+            .map(|&rid| ItemAddress::symbolic(rid, vec![1]))
+            .collect();
+        match self.read_multi(&addresses) {
+            Ok(values) if values.len() == 1 || values.iter().any(|value| value.is_ok()) => {
+                Ok(values.into_iter().map(type_info_rid_of).collect())
             }
-            Err(
-                e @ (Error::Io(_)
-                | Error::Timeout
-                | Error::NotConnected
-                | Error::Protocol(_)
-                | Error::Tls(_)),
-            ) => Err(e),
-            Err(_) => Ok(None),
+            Err(e) if ends_browse(&e) => Err(e),
+            // The PLC may have refused the request as a whole: ask for each block alone.
+            _ => addresses
+                .iter()
+                .map(
+                    |address| match self.read_multi(std::slice::from_ref(address)) {
+                        Ok(mut values) => Ok(values.pop().and_then(type_info_rid_of)),
+                        Err(e) if ends_browse(&e) => Err(e),
+                        Err(_) => Ok(None),
+                    },
+                )
+                .collect(),
         }
     }
 
@@ -2065,18 +2086,26 @@ impl Client {
     )> {
         let blocks = self.list_datablocks()?;
         let mut roots = Vec::new();
-        for block in &blocks {
-            if block.number == 0 || block.relation_id == 0 {
-                continue;
-            }
-            let rid = block.relation_id;
-            match self.with_reconnect(|client| client.type_info_rid(rid))? {
-                Some(ti) if ti != 0 => roots.push(browse::Root {
-                    name: block.name.clone(),
-                    access_id: rid,
-                    type_info_rid: ti,
-                }),
-                _ => {}
+        let numbered: Vec<_> = blocks
+            .iter()
+            .filter(|block| block.number != 0 && block.relation_id != 0)
+            .collect();
+        let most = match self.max_items_per_request {
+            0 => numbered.len().max(1),
+            most => most,
+        };
+        for part in numbered.chunks(most) {
+            let rids: Vec<_> = part.iter().map(|block| block.relation_id).collect();
+            let type_infos = self.with_reconnect(|client| client.type_info_rids(&rids))?;
+            for (block, type_info_rid) in part.iter().zip(type_infos) {
+                match type_info_rid {
+                    Some(type_info_rid) if type_info_rid != 0 => roots.push(browse::Root {
+                        name: block.name.clone(),
+                        access_id: block.relation_id,
+                        type_info_rid,
+                    }),
+                    _ => {}
+                }
             }
         }
         for (name, access_id, type_info_rid) in browse::PROCESS_AREAS {

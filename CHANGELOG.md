@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- A V1 SessionKey session with a password echoes a SystemOMS version above 704 as 704. An S7-1200 on FW V4.7
+  reports 897 and refuses the password otherwise (gijzelaerr/s7commplus-python#353, which reports it for a CPU 1214C).
+  Tested against the emulator only, not on a PLC.
+- `station_name` reads the CPU's name in the TIA project and `network_parameters` the IP address, subnet mask, router and
+  PROFINET device name of its interface X1, as s7commplus-python does.
+- A type-safe BLOB with flags 0, which attribute 7921 of a PLC's CPU object is, decodes. It made a read of every
+  attribute of that object fail.
+
 ## 0.4.0 (2027-01-02)
 
 - The client asks the PLC for no ServerSession.Role. It asked for role 1, which TIA Portal uses, and

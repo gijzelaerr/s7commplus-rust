@@ -180,6 +180,17 @@ fn read(client: &mut Client, command: &str) -> Option<Result<(), String>> {
                 row(&[&"tag-table", &table.name, &table.modified, &folder]);
             }
         }),
+        "station-name" => client
+            .station_name()
+            .map(|name| row(&[&name.unwrap_or_default()])),
+        "network-parameters" => client.network_parameters().map(|p| {
+            println!("address {}", p.address);
+            println!("mask {}", p.subnet_mask);
+            println!("router {}", p.router);
+            if let Some(name) = p.device_name {
+                println!("device-name {name}");
+            }
+        }),
         "cycle-time" => client.cycle_time().map(|time| {
             let show = |name: &str, time: Option<Duration>| {
                 if let Some(time) = time {

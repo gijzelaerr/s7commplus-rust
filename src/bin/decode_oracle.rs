@@ -384,6 +384,14 @@ fn plcsim(kind: &str, data: &[u8]) -> Option<String> {
                 hex(&patched)
             })
         }
+        "legacyoms" => {
+            let echo = session::legacy_system_oms_echo(data);
+            Some(if echo.is_empty() {
+                "-".to_string()
+            } else {
+                hex(&echo)
+            })
+        }
         "plcsimblob" => {
             if data.len() != 20 + 24 + 24 + 16 + 32 + 64 {
                 return None;
@@ -1030,7 +1038,7 @@ fn more_kinds(kind: &str, data: &[u8]) -> Option<String> {
         "createobj" => create_object(data),
         "inflate" => inflate(data),
         "presets" => Some(presets(data)),
-        "gcm24" | "plcsimecho" | "plcsimblob" | "plcsimlegit" => plcsim(kind, data),
+        "gcm24" | "legacyoms" | "plcsimecho" | "plcsimblob" | "plcsimlegit" => plcsim(kind, data),
         "cpustate" => cpu_state(data),
         "blockprops" => block_properties(data),
         "programobjects" => program_objects(data),

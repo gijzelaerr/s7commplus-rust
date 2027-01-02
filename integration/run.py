@@ -39,7 +39,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from s7commplus import Client, StoredTrace
-from s7commplus.protocol import AccessLevel, DataType, ProtocolVersion
+from s7commplus.protocol import AccessLevel, DataType, FunctionCode, ProtocolVersion
 from s7commplus.server import S7CommPlusServer
 from s7commplus.v1_session_key.key_derivation import derive_session_key
 from s7commplus.v1_session_key.real_plc import authenticator
@@ -136,6 +136,45 @@ class BlobKeyServer(SessionKeyServer):
         ) and super()._is_valid_session_key_setup(request_data)
 
 
+class HighOmsServer(SessionKeyServer):
+    """An S7-1200 that reports SystemOMS 897 (CPU 1214C 6ES7 214-1AG40-0XB0, FW V4.7): it refuses a
+    password unless the session setup echoed the legacy SystemOMS 704 (gijzelaerr/s7commplus-python#353).
+    To show that a client without a password echoes the PLC's own value, this emulator refuses
+    the reads of a session that echoed 704 and gave no password."""
+
+    _echoed_legacy = False
+    _legitimated = False
+
+    @staticmethod
+    def _build_server_session_version_struct() -> bytes:
+        element = encode_uint32_vlq(315) + bytes([0x00, DataType.UDINT])
+        struct_value = SessionKeyServer._build_server_session_version_struct().replace(
+            b"1;6ES7 215-1AG40-0XB0 ;V4.2", b"1;6ES7 214-1AG40-0XB0 ;V4.7"
+        )
+        reported = element + encode_uint32_vlq(ProtocolVersion.V1)
+        assert struct_value.count(reported) == 1
+        return struct_value.replace(reported, element + encode_uint32_vlq(897))
+
+    def _is_valid_session_key_setup(self, request_data: bytes) -> bool:
+        element = encode_uint32_vlq(315) + bytes([0x00, DataType.UDINT])
+        self._echoed_legacy = element + encode_uint32_vlq(704) in request_data
+        self._legitimated = False
+        return (self._echoed_legacy or element + encode_uint32_vlq(897) in request_data) and (
+            super()._is_valid_session_key_setup(request_data)
+        )
+
+    def _handle_set_var_substreamed(self, seq_num: int, session_id: int, request_data: bytes) -> bytes:
+        if not self._echoed_legacy:
+            return self._build_error_response(seq_num, session_id, FunctionCode.SET_VAR_SUBSTREAMED)
+        self._legitimated = True
+        return super()._handle_set_var_substreamed(seq_num, session_id, request_data)
+
+    def _handle_get_multi_variables(self, seq_num: int, session_id: int, request_data: bytes) -> bytes:
+        if self._echoed_legacy and not self._legitimated:
+            return self._build_error_response(seq_num, session_id, FunctionCode.GET_MULTI_VARIABLES)
+        return super()._handle_get_multi_variables(seq_num, session_id, request_data)
+
+
 def give_python_client_key2() -> None:
     """The Python client builds its blob with KEY2, so it derives the emulator's key."""
     original = authenticator.RealPlcAuthenticator.__init__
@@ -221,6 +260,7 @@ def emulator(
     fingerprint: str | None = None,
     family_only: bool = False,
     blob_key_signs: bool = False,
+    high_oms: bool = False,
     type_times: bool = True,
     **options: object,
 ) -> Iterator[S7CommPlusServer]:
@@ -229,6 +269,8 @@ def emulator(
         server_class = FamilyOnlyServer if family_only else SessionKeyServer
         if blob_key_signs:
             server_class = BlobKeyServer
+        if high_oms:
+            server_class = HighOmsServer
         server: S7CommPlusServer = server_class(
             public_key_fingerprint=fingerprint,
             session_challenge=CHALLENGE,
@@ -758,6 +800,15 @@ def family_only_checks() -> None:
             expect(
                 read.returncode == 0 and read.stdout.strip() == "02030405",
                 f"S7-1200 FW V4.0 without a key id: read: {read.stdout!r} {read.stderr!r}",
+            )
+    # An S7-1200 that reports SystemOMS 897: it takes a password only after a setup that echoed 704, and a
+    # client without a password echoes 897.
+    with emulator(fingerprint="01:BD426B091F08731A", high_oms=True) as server:
+        for password in (("--password", "secret"), ()):
+            read = cli(server.port, "read", "1", "2", "4", flags=key2 + password)
+            expect(
+                read.returncode == 0 and read.stdout.strip() == "02030405",
+                f"SystemOMS 897, {'a' if password else 'no'} password: {read.stdout!r} {read.stderr!r}",
             )
 
 

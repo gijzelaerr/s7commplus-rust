@@ -14,7 +14,7 @@ use s7commplus::pvalue::datatype;
 use s7commplus::text_library::{self, TextList, TextLists};
 use s7commplus::trace::{self, BlockWatchResult, TraceJob};
 use s7commplus::tree::{Item, Object, Value};
-use s7commplus::{notification, snapshot, typeinfo};
+use s7commplus::{network, notification, snapshot, typeinfo};
 use std::fmt::Display;
 
 /// The result of a case of these kinds, `None` when it is refused.
@@ -23,6 +23,20 @@ pub fn answer(kind: &str, data: &[u8]) -> Option<String> {
         "textlists" => text_lists(data),
         "alarmtexts" => alarm_texts(data),
         "languages" => languages(data),
+        "station" => {
+            let name = network::parse_station_name(&strict_explore(data)?).ok()?;
+            Some(name.map_or("-".into(), |name| hex(name.as_bytes())))
+        }
+        "network" => {
+            let p = network::parse_network_parameters(&strict_explore(data)?).ok()?;
+            let device = p
+                .device_name
+                .map_or("-".into(), |name| hex(name.as_bytes()));
+            Some(format!(
+                "{}/{}/{}/{device}",
+                p.address, p.subnet_mask, p.router
+            ))
+        }
         "listnames" => list_names(data),
         "alarmclasses" => alarm_classes(data),
         "hmiinfo" => hmi_info(data),

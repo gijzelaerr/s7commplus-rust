@@ -4,6 +4,7 @@
 
 use crate::cursor::Cursor;
 use crate::pvalue::datatype;
+use crate::vlq;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -125,6 +126,32 @@ pub fn patch_plcsim_server_session_version(raw: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&raw[copied..]);
     out
+}
+
+/// The SystemOMS an older engineering tool echoes (s7commplus `LEGACY_SYSTEM_OMS`).
+pub const LEGACY_SYSTEM_OMS: u32 = 704;
+
+/// The ServerSessionVersion a V1 SessionKey session with a password echoes: a SystemOMS
+/// (element 315) above [`LEGACY_SYSTEM_OMS`] lowered to it, every other byte kept (s7commplus
+/// `_downgrade_system_oms_in_session_version`). A CPU 1214C on FW V4.7 reports 897 and
+/// refuses the password of a session that echoes it (gijzelaerr/s7commplus-python#353, seen
+/// on that CPU only).
+pub fn legacy_system_oms_echo(raw: &[u8]) -> Vec<u8> {
+    let element = struct_elements(raw)
+        .into_iter()
+        .find(|e| e.key == SYSTEM_OMS);
+    let reported = element
+        .filter(|e| e.datatype == datatype::UDINT)
+        .and_then(|e| Some((e, Cursor::at(raw, e.value_start).vlq_u32().ok()?)));
+    match reported {
+        Some((e, value)) if value > LEGACY_SYSTEM_OMS => {
+            let mut out = raw[..e.value_start].to_vec();
+            vlq::put_u32(&mut out, LEGACY_SYSTEM_OMS);
+            out.extend_from_slice(&raw[e.end..]);
+            out
+        }
+        _ => raw.to_vec(),
+    }
 }
 
 /// (SystemOMS, ProjectOMS) of a ServerSessionVersion: `None` without a SystemOMS

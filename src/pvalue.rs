@@ -135,7 +135,12 @@ impl PValue {
                 vlq::put_u32(out, *root);
                 out.extend_from_slice(&header.to_be_bytes());
                 vlq::put_u32(out, *flags);
-                put_bytes(out, data);
+                if *flags == 0 {
+                    out.extend_from_slice(data);
+                    out.push(0);
+                } else {
+                    put_bytes(out, data);
+                }
             }
             PValue::WString(data) => put_bytes(out, data),
         }
@@ -206,6 +211,24 @@ fn typed_blob_flags(flags: u32) -> bool {
     matches!(flags, 0x02 | 0x03 | 0x83)
 }
 
+/// What a type-safe BLOB with flags 0 holds instead of a length and bytes: members, each a key
+/// and a plain BLOB, up to the key 0. They are returned as sent, without that key. Attribute
+/// 7921 of the CPU object of a CPU 1211C FW V4.7, a CPU 1511-1 PN FW V2.9.9 and a CPU 1512SP
+/// F-1 PN FW V4.1.6 is such a BLOB.
+fn read_blob_members<'a>(cursor: &mut Cursor<'a>) -> Result<&'a [u8], DecodeError> {
+    let from = cursor.rest();
+    loop {
+        let end = from.len() - cursor.remaining();
+        if cursor.vlq_u32()? == 0 {
+            return Ok(&from[..end]);
+        }
+        if cursor.u16be()? != u16::from(datatype::BLOB) || cursor.vlq_u32()? > 1 {
+            return Err(cursor.invalid("unsupported member of a type-safe BLOB"));
+        }
+        read_bytes(cursor)?;
+    }
+}
+
 /// A BLOB after its datatype byte.
 pub fn decode_blob_body(cursor: &mut Cursor) -> Result<PValue, DecodeError> {
     let root = cursor.vlq_u32()?;
@@ -215,10 +238,12 @@ pub fn decode_blob_body(cursor: &mut Cursor) -> Result<PValue, DecodeError> {
     } else {
         let header = cursor.u64be()?;
         let flags = cursor.vlq_u32()?;
-        if !typed_blob_flags(flags) {
-            return Err(cursor.invalid("unsupported type-safe BLOB flags"));
+        let data = match flags {
+            0 => read_blob_members(cursor)?,
+            flags if typed_blob_flags(flags) => read_bytes(cursor)?,
+            _ => return Err(cursor.invalid("unsupported type-safe BLOB flags")),
         }
-        let data = read_bytes(cursor)?.to_vec();
+        .to_vec();
         Ok(PValue::TypedBlob {
             root,
             header,
@@ -293,6 +318,12 @@ mod tests {
                 flags: 0x83,
                 data: vec![4],
             },
+            PValue::TypedBlob {
+                root: 1848,
+                header: 0,
+                flags: 0,
+                data: b"\x8e\x39\x00\x14\x00\x00\x8e\x3a\x00\x14\x00\x02\xaa\xbb".to_vec(),
+            },
             PValue::WString(b"abc".to_vec()),
         ];
         for value in values {
@@ -300,6 +331,9 @@ mod tests {
             let mut cursor = Cursor::new(&bytes);
             assert_eq!(decode(&mut cursor), Ok(value));
             assert!(cursor.is_empty());
+            for n in 0..bytes.len() {
+                assert!(decode(&mut Cursor::new(&bytes[..n])).is_err());
+            }
         }
     }
 }

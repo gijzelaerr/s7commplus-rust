@@ -76,7 +76,8 @@
 //!   [`Client::text_lists`] and [`Client::alarm_texts`] the texts.
 //! - **CPU:** [`Client::get_cpu_state`] and its STOP and RUN requests,
 //!   [`Client::get_plc_time`] and its setter, [`Client::read_identification`]
-//!   (I&M data), [`Client::device_info`], [`Client::cycle_time`],
+//!   (I&M data), [`Client::device_info`], [`Client::station_name`],
+//!   [`Client::network_parameters`], [`Client::cycle_time`],
 //!   [`Client::memory_usage`] and [`Client::communication_limits`].
 //! - **Data block snapshots:** [`Client::take_snapshot`], [`Client::load_snapshot`] and
 //!   [`Client::reset_to_start_values`].
@@ -134,6 +135,7 @@ pub mod inflate;
 pub mod keyed;
 pub mod legitimation;
 pub mod message;
+pub mod network;
 pub mod notification;
 pub mod program;
 pub mod program_structure;

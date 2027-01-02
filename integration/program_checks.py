@@ -55,6 +55,7 @@ def expected_lines(client: Client) -> dict[tuple[str, ...], list[str]]:
     memory = client.get_memory_usage()
     structure = client.get_program_structure()
     snapshot = client.take_snapshot(1)
+    network = client.get_network_parameters()
 
     def list_rows(found: Any) -> list[str]:
         return [row("name", name, number) for name, number in found.names.items()] + [
@@ -90,6 +91,13 @@ def expected_lines(client: Client) -> dict[tuple[str, ...], list[str]]:
             ]
         ],
         ("limits",): fields(client.get_communication_limits()),
+        ("station-name",): [row(client.get_station_name())],
+        ("network-parameters",): [
+            f"address {network.ip_address}",
+            f"mask {network.subnet_mask}",
+            f"router {network.router}",
+            f"device-name {network.device_name}",
+        ],
         ("cycle-time",): fields(client.get_cycle_time(), 1_000_000),
         ("memory-usage",): [
             f"{name} {area.total} {area.used}"

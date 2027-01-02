@@ -58,7 +58,8 @@
 //!   time                          the PLC clock, nanoseconds since 1970 UTC
 //!   set-time NANOSECONDS|now
 //!   tag-details, languages, text-lists \[LCID...\], alarm-texts \[LCID...\],
-//!   alarm-classes, alarm-messages, program-structure, cycle-time, memory-usage, limits,
+//!   alarm-classes, alarm-messages, program-structure, station-name, network-parameters,
+//!   cycle-time, memory-usage, limits,
 //!   snapshot DB, traces, stored-traces   as s7commplus-lean-cli prints them (its docs/CLI.md)
 //!   load-snapshot DB TYPE-INFO STAMP CLASSIC RETAIN VOLATILE, reset-to-start-values DB,
 //!   create-trace NAME REQUEST TRIGGER INTERPRETATION SIZE, enable-trace ID on|off,

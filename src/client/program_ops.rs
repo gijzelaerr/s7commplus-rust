@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cpu_usage::{self, CommunicationLimits, CycleTime, MemoryUsage};
+use crate::network::{self, NetworkParameters};
 use crate::program_structure::{self, ProgramStructure};
 use crate::pvalue::{PValue, datatype};
 use crate::snapshot::{self, DataBlockSnapshot};
@@ -193,6 +194,23 @@ impl Client {
             }
             (_, values) => Ok(values),
         }
+    }
+
+    /// The CPU's name in the TIA project, such as `PLC_1`; `None` when the PLC does not send one.
+    pub fn station_name(&mut self) -> Result<Option<String>> {
+        self.retry_read(|this| {
+            let trees = this.explore(network::STATION_RID, &[network::STATION_NAME_ATTRIBUTE])?;
+            Ok(network::parse_station_name(&trees)?)
+        })
+    }
+
+    /// The IP address, subnet mask, router and PROFINET device name of the interface X1.
+    pub fn network_parameters(&mut self) -> Result<NetworkParameters> {
+        self.retry_read(|this| {
+            let asked = [network::NETWORK_PARAMETERS_ATTRIBUTE];
+            let trees = this.explore(network::NETWORK_PARAMETERS_RID, &asked)?;
+            Ok(network::parse_network_parameters(&trees)?)
+        })
     }
 
     /// The cycle times that TIA Portal's "Online & diagnostics" shows.

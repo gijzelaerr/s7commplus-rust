@@ -755,6 +755,9 @@ impl Client {
                 // S7-1500 values of elements 315-318.
                 let echo = if key.family == KeyFamily::Plcsim {
                     crate::session::patch_plcsim_server_session_version(&server_session_version)
+                } else if options.password.as_deref().is_some_and(|p| !p.is_empty()) {
+                    // Newer firmware refuses a password unless the echo carries a legacy SystemOMS.
+                    crate::session::legacy_system_oms_echo(&server_session_version)
                 } else {
                     server_session_version.clone()
                 };
@@ -2201,7 +2204,7 @@ impl Client {
     /// `db_read_multi`, `read_multi`, `area_read`, `read_symbolic`, `read_tag(s)`,
     /// `read_value(s)`, `get_cpu_state`, `get_plc_time`, `read_identification`,
     /// `browse`, `languages`, `text_lists`, `alarm_texts`, `alarm_classes`,
-    /// `program_structure`, `cycle_time`, `memory_usage`, `communication_limits`,
+    /// `program_structure`, `station_name`, `network_parameters`, `cycle_time`, `memory_usage`, `communication_limits`,
     /// `take_snapshot`, `traces`, `stored_traces`), once, after a lost connection ([`Error::Io`] or [`Error::NotConnected`]
     /// after a timeout closed the session). A write is never retried: it may have been
     /// applied. It stands down while data or alarm subscriptions or block watches depend on the session,

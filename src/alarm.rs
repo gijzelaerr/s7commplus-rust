@@ -4,6 +4,7 @@
 use crate::DecodeError;
 use crate::cursor::Cursor;
 use crate::notification::{self, Notification};
+use crate::text_library::TextLists;
 use crate::tree::{Item, Object, decode_tree};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,6 +12,8 @@ use alloc::vec::Vec;
 /// The class of an alarm object (s7commplus `Ids.ALARM_DAI_CLASS_RID`).
 pub const ALARM_CLASS_ID: u32 = 2681;
 const RETURN_VALUE: u8 = 0x81;
+/// The language id of alarm texts that hold for every language.
+const INVARIANT_LANGUAGE: u32 = 127;
 
 /// Attribute ids of an alarm object.
 pub mod attr {
@@ -158,7 +161,7 @@ pub fn alarm_subscription_request(
     scalar(&mut out, sub_ids::ROUTE_MODE, datatype::USINT, &[2]);
     scalar(&mut out, sub_ids::ACTIVE, datatype::BOOL, &[1]);
     attribute(&mut out, sub_ids::REFERENCE_LIST);
-    udint_array(&mut out, &[0x8001_0000, 0, 0]);
+    crate::message::put_udint_array(&mut out, &[0x8001_0000, 0, 0]);
     scalar(&mut out, sub_ids::CYCLE_TIME, datatype::UDINT, &[0]);
     scalar(&mut out, sub_ids::DELAY_TIME, datatype::UDINT, &[0]);
     scalar(&mut out, sub_ids::DISABLED, datatype::USINT, &[0]);
@@ -193,7 +196,7 @@ pub fn alarm_subscription_request(
         attribute(&mut out, alarm_ids::REF_ALARM_DOMAIN_FILTER);
         uint_array(&mut out, domains.unwrap_or(&[0xffff]), 0x20);
         attribute(&mut out, alarm_ids::REF_TEXT_LANGUAGES);
-        udint_array(&mut out, languages.unwrap_or(&[]));
+        crate::message::put_udint_array(&mut out, languages.unwrap_or(&[]));
         scalar(&mut out, alarm_ids::REF_SEND_TEXTS, datatype::BOOL, &[1]);
     }
     out.push(element::RELATION);
@@ -202,14 +205,6 @@ pub fn alarm_subscription_request(
     out.extend_from_slice(&[element::TERMINATING_OBJECT, element::TERMINATING_OBJECT]);
     out.extend_from_slice(&0u32.to_be_bytes());
     Ok(out)
-}
-
-fn udint_array(out: &mut Vec<u8>, values: &[u32]) {
-    out.extend_from_slice(&[0x20, crate::pvalue::datatype::UDINT]);
-    crate::vlq::put_u32(out, values.len() as u32);
-    for v in values {
-        crate::vlq::put_u32(out, *v);
-    }
 }
 
 fn uint_array(out: &mut Vec<u8>, values: &[u16], flags: u8) {
@@ -451,6 +446,15 @@ pub fn alarm_record(object: &Object) -> Option<AlarmRecord> {
 impl Alarm {
     /// Builds an alarm from its object; `languages` keeps only those texts.
     pub fn from_object(object: &Object, languages: Option<&[u32]>) -> Alarm {
+        Alarm::from_object_with(object, languages, None)
+    }
+
+    /// [`from_object`](Self::from_object) that also fills in the texts of text lists.
+    pub fn from_object_with(
+        object: &Object,
+        languages: Option<&[u32]>,
+        lists: Option<&TextLists>,
+    ) -> Alarm {
         use crate::tree::{Attr, Value};
         let (state_attr, state) = state_of(object);
         let mut timestamp = None;
@@ -483,7 +487,11 @@ impl Alarm {
             }
             _ => String::new(),
         };
-        let texts = text_entries(object)
+        let mut texts = text_entries(object);
+        if let Some(lists) = lists {
+            translate_invariant(&mut texts, &lists.languages);
+        }
+        let texts = texts
             .into_iter()
             .filter(|(language, _)| languages.is_none_or(|l| l.contains(language)))
             .map(|(language, by_id)| {
@@ -492,7 +500,12 @@ impl Alarm {
                         .iter()
                         .find(|(i, _)| *i == id)
                         .map_or_else(String::new, |(_, data)| {
-                            interpolate(&String::from_utf8_lossy(data), &associated_values)
+                            crate::alarm_text::fill(
+                                &String::from_utf8_lossy(data),
+                                &associated_values,
+                                lists,
+                                language,
+                            )
                         })
                 };
                 let text = AlarmText {
@@ -524,9 +537,14 @@ impl Alarm {
 impl AlarmNotification {
     /// The notification's alarms.
     pub fn alarms(&self, languages: Option<&[u32]>) -> Vec<Alarm> {
+        self.alarms_with(languages, None)
+    }
+
+    /// [`alarms`](Self::alarms) that also fills in the texts of text lists.
+    pub fn alarms_with(&self, languages: Option<&[u32]>, lists: Option<&TextLists>) -> Vec<Alarm> {
         self.alarm_objects()
             .iter()
-            .map(|o| Alarm::from_object(o, languages))
+            .map(|o| Alarm::from_object_with(o, languages, lists))
             .collect()
     }
 }
@@ -535,6 +553,15 @@ impl AlarmNotification {
 pub fn alarms_from_explore(
     payload: &[u8],
     languages: Option<&[u32]>,
+) -> Result<Vec<Alarm>, DecodeError> {
+    alarms_from_explore_with(payload, languages, None)
+}
+
+/// [`alarms_from_explore`] that also fills in the texts of text lists.
+pub fn alarms_from_explore_with(
+    payload: &[u8],
+    languages: Option<&[u32]>,
+    lists: Option<&TextLists>,
 ) -> Result<Vec<Alarm>, DecodeError> {
     let mut alarms = Vec::new();
     for items in crate::message::explore_trees(payload)? {
@@ -549,221 +576,97 @@ pub fn alarms_from_explore(
         alarms.extend(
             all.into_iter()
                 .filter(|o| o.class_id == ALARM_CLASS_ID)
-                .map(|o| Alarm::from_object(o, languages)),
+                .map(|o| Alarm::from_object_with(o, languages, lists)),
         );
     }
     Ok(alarms)
 }
 
-/// An associated value as text, by its softdatatype (s7commplus
-/// `_decode_associated_value`).
-enum Associated {
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-fn associated(root: u32, v: &[u8]) -> Option<Associated> {
-    let be = |n: usize| -> Option<u64> {
-        let bytes = v.get(..n)?;
-        (v.len() == n).then(|| bytes.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)))
-    };
-    let utf16 = |data: &[u8]| {
-        let units: Vec<u16> = data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| u16::from_be_bytes(*p))
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    Some(match root {
-        r if r == 0x0200_0013 || (0x020a_0000..=0x020a_ffff).contains(&r) => {
-            let size = usize::from(*v.get(1)?);
-            let end = (2 + size).min(v.len());
-            Associated::Text(v.get(2..end)?.iter().map(|&b| char::from(b)).collect())
-        }
-        r if r == 0x0200_003e || (0x020b_0000..=0x020b_ffff).contains(&r) => {
-            let size = usize::from(u16::from_be_bytes([*v.get(2)?, *v.get(3)?]));
-            let end = (4 + 2 * size).min(v.len());
-            Associated::Text(utf16(v.get(4..end)?))
-        }
-        0x0200_0001 => Associated::Int(i64::from(*v.first()? != 0)),
-        0x0200_0002 | 0x0200_0034 => Associated::Int(i64::from(*v.first()?)),
-        0x0200_0003 => Associated::Text(char::from(*v.first()?).into()),
-        0x0200_0037 => Associated::Int(be(1)? as u8 as i8 as i64),
-        0x0200_0004 | 0x0200_0035 => Associated::Int(be(2)? as i64),
-        0x0200_0005 => Associated::Int(be(2)? as u16 as i16 as i64),
-        0x0200_0006 | 0x0200_0036 => Associated::Int(be(4)? as i64),
-        0x0200_0007 => Associated::Int(be(4)? as u32 as i32 as i64),
-        0x0200_0008 => Associated::Float(f64::from(f32::from_bits(be(4)? as u32))),
-        0x0200_0030 => Associated::Float(f64::from_bits(be(8)?)),
-        0x0200_003d => Associated::Text(utf16(v.get(..2)?)),
-        _ => return None,
-    })
-}
-
-/// Formats one value with a printf-style spec (`%5.2f`, `%d`, `%s`, `%X`), as
-/// Python's `%` operator does for the conversions alarm texts use.
-fn format_spec(spec: &str, value: &Associated) -> Option<String> {
-    let body = spec.strip_prefix('%')?;
-    let conversion = body.chars().last()?;
-    let mut rest = &body[..body.len() - conversion.len_utf8()];
-    let mut left = false;
-    let mut zero = false;
-    let mut plus = false;
-    let mut space = false;
-    while let Some(c) = rest.chars().next() {
-        match c {
-            '-' => left = true,
-            '0' => zero = true,
-            '+' => plus = true,
-            ' ' => space = true,
-            '#' => {}
-            _ => break,
-        }
-        rest = &rest[1..];
-    }
-    let (width, precision) = match rest.split_once('.') {
-        Some((w, p)) => (w, Some(p)),
-        None => (rest, None),
-    };
-    let width: usize = if width.is_empty() {
-        0
-    } else {
-        width.parse().ok()?
-    };
-    let precision: Option<usize> = match precision {
-        Some("") => Some(0),
-        Some(p) => Some(p.parse().ok()?),
-        None => None,
-    };
-    let sign = |negative: bool| {
-        if negative {
-            "-"
-        } else if plus {
-            "+"
-        } else if space {
-            " "
-        } else {
-            ""
-        }
-    };
-    let (prefix, digits, numeric) = match (conversion, value) {
-        ('d' | 'i' | 'u', Associated::Int(v)) => {
-            (sign(*v < 0), alloc::format!("{}", v.unsigned_abs()), true)
-        }
-        ('d' | 'i' | 'u', Associated::Float(v)) => {
-            if !v.is_finite() {
-                return None;
-            }
-            let t = *v as i64;
-            (sign(t < 0), alloc::format!("{}", t.unsigned_abs()), true)
-        }
-        ('x', Associated::Int(v)) => (sign(*v < 0), alloc::format!("{:x}", v.unsigned_abs()), true),
-        ('X', Associated::Int(v)) => (sign(*v < 0), alloc::format!("{:X}", v.unsigned_abs()), true),
-        ('o', Associated::Int(v)) => (sign(*v < 0), alloc::format!("{:o}", v.unsigned_abs()), true),
-        ('f' | 'F', Associated::Int(v)) => (
-            sign(*v < 0),
-            alloc::format!("{:.*}", precision.unwrap_or(6), v.unsigned_abs() as f64),
-            true,
-        ),
-        ('f' | 'F', Associated::Float(f)) => {
-            if !f.is_finite() {
-                return None;
-            }
-            (
-                sign(*f < 0.0),
-                alloc::format!(
-                    "{:.*}",
-                    precision.unwrap_or(6),
-                    if *f < 0.0 { -*f } else { *f }
-                ),
-                true,
-            )
-        }
-        ('s', v) => {
-            let mut text = match v {
-                Associated::Int(i) => alloc::format!("{i}"),
-                Associated::Float(f) => python_float(*f),
-                Associated::Text(t) => t.clone(),
-            };
-            if let Some(p) = precision {
-                text = text.chars().take(p).collect();
-            }
-            ("", text, false)
-        }
-        ('c', Associated::Text(t)) if t.chars().count() == 1 => ("", t.clone(), false),
-        _ => return None,
-    };
-    let length = prefix.chars().count() + digits.chars().count();
-    let pad = width.saturating_sub(length);
-    let mut out = String::new();
-    if left {
-        out.push_str(prefix);
-        out.push_str(&digits);
-        out.extend(core::iter::repeat_n(' ', pad));
-    } else if zero && numeric {
-        out.push_str(prefix);
-        out.extend(core::iter::repeat_n('0', pad));
-        out.push_str(&digits);
-    } else {
-        out.extend(core::iter::repeat_n(' ', pad));
-        out.push_str(prefix);
-        out.push_str(&digits);
-    }
-    Some(out)
-}
-
-/// Python's `str(float)` for the values alarm texts show.
-fn python_float(f: f64) -> String {
-    if f.is_finite() && f > -1e16 && f < 1e16 && f == (f as i64) as f64 {
-        alloc::format!("{f:.1}")
-    } else {
-        alloc::format!("{f}")
-    }
-}
-
-/// Replaces `@<index><printf spec>@` tokens with the associated values, leaving a
-/// token whose value is missing or does not fit its spec as it is.
+/// Replaces the tokens of an alarm text, such as `@1%5.2f@`, by the associated values they
+/// name (each with its softdatatype), leaving a token whose value is missing or does not fit
+/// as it is. [`Client::read_alarms_with`](crate::client::Client::read_alarms_with) also fills
+/// in the texts of text lists.
 pub fn interpolate(text: &str, values: &[(u32, Vec<u8>)]) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('@') {
-        out.push_str(&rest[..start]);
-        let token = &rest[start..];
-        let replaced = (|| {
-            let after = &token[1..];
-            let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 || !after[digits..].starts_with('%') {
-                return None;
-            }
-            let end = after[digits..].find('@')?;
-            let spec = &after[digits..digits + end];
-            if spec.len() < 2 {
-                return None;
-            }
-            let index: usize = after[..digits].parse().ok()?;
-            let full = 1 + digits + end + 1;
-            let value = values.get(index).and_then(|(root, v)| associated(*root, v));
-            let text = value.and_then(|v| format_spec(spec, &v));
-            Some((full, text))
-        })();
-        match replaced {
-            Some((full, Some(text))) => {
-                out.push_str(&text);
-                rest = &token[full..];
-            }
-            Some((full, None)) => {
-                out.push_str(&token[..full]);
-                rest = &token[full..];
-            }
-            None => {
-                out.push('@');
-                rest = &token[1..];
-            }
+    interpolate_with(text, values, None, 0)
+}
+
+/// [`interpolate`] that also replaces the tokens that name a text list, such as
+/// `@1%t#280K@`, by its text in a language.
+pub fn interpolate_with(
+    text: &str,
+    values: &[(u32, Vec<u8>)],
+    lists: Option<&TextLists>,
+    language_id: u32,
+) -> String {
+    crate::alarm_text::fill(text, values, lists, language_id)
+}
+
+/// What an alarm tells a display, decoded from [`Alarm::hmi_info`]. The fields after
+/// `priority` are `None` when the PLC sends an older layout without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlarmHmiInfo {
+    /// The layout: 256 up to the priority, 258 and more with every field.
+    pub syntax_id: u16,
+    pub version: u16,
+    /// The number TIA Portal gives the alarm.
+    pub client_alarm_id: u32,
+    pub priority: u8,
+    /// The id of its [`AlarmClass`](crate::text_library::AlarmClass), e.g. 34 for "No
+    /// Acknowledgement".
+    pub alarm_class: Option<u16>,
+    /// The kind of producer, e.g. 5 for a motion control alarm.
+    pub producer: Option<u8>,
+    /// Its acknowledgement group.
+    pub group_id: Option<u8>,
+    /// Of unknown meaning.
+    pub flags: Option<u8>,
+}
+
+impl AlarmHmiInfo {
+    /// `None` when the bytes are cut short or have an unknown layout.
+    pub fn parse(data: &[u8]) -> Option<AlarmHmiInfo> {
+        let mut cursor = Cursor::new(data);
+        let info = AlarmHmiInfo {
+            syntax_id: cursor.u16be().ok().filter(|syntax| *syntax >= 256)?,
+            version: cursor.u16be().ok()?,
+            client_alarm_id: cursor.u32be().ok()?,
+            priority: cursor.u8().ok()?,
+            alarm_class: None,
+            producer: None,
+            group_id: None,
+            flags: None,
+        };
+        if info.syntax_id < 258 {
+            return Some(info);
+        }
+        cursor.skip(3).ok()?;
+        Some(AlarmHmiInfo {
+            alarm_class: Some(cursor.u16be().ok()?),
+            producer: Some(cursor.u8().ok()?),
+            group_id: Some(cursor.u8().ok()?),
+            flags: Some(cursor.u8().ok()?),
+            ..info
+        })
+    }
+}
+
+impl Alarm {
+    /// What the alarm tells a display; `None` when `hmi_info` has an unknown layout.
+    pub fn hmi(&self) -> Option<AlarmHmiInfo> {
+        AlarmHmiInfo::parse(&self.hmi_info)
+    }
+}
+
+/// Adds the texts for every language, which only text lists translate, once for each project
+/// language without texts of its own.
+fn translate_invariant(texts: &mut Vec<LanguageTexts>, languages: &[u32]) {
+    let Some((_, invariant)) = texts.iter().find(|(l, _)| *l == INVARIANT_LANGUAGE) else {
+        return;
+    };
+    let invariant = invariant.clone();
+    for language in languages {
+        if !texts.iter().any(|(l, _)| l == language) {
+            texts.push((*language, invariant.clone()));
         }
     }
-    out.push_str(rest);
-    out
 }

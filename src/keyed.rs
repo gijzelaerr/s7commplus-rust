@@ -428,7 +428,7 @@ pub fn legitimation_outcome(raw: &[u8], stripped: &[u8]) -> LegitimationOutcome 
 }
 
 /// Whether a keyed reply carries its IntegrityId after the body (and so starts with its
-/// return value): GetVarSubstreamed on both key families; on an S7-1500 the write-class
+/// return value): GetVarSubstreamed and SetVarSubstreamed on both key families; on an S7-1500 the write-class
 /// replies (SetMultiVariables, SetVariable, CreateObject, DeleteObject); on an S7-1200
 /// CreateObject, SetMultiVariables and SetVariable. GetMultiVariables and EXPLORE replies
 /// carry it after the body too (s7commplus `_integrity_id_follows_body`,
@@ -439,7 +439,10 @@ pub fn id_follows_body(family: KeyFamily, function: u16) -> bool {
     {
         return true;
     }
-    if function == function::GET_VAR_SUBSTREAMED {
+    if matches!(
+        function,
+        function::GET_VAR_SUBSTREAMED | function::SET_VAR_SUBSTREAMED
+    ) {
         return true;
     }
     match family {

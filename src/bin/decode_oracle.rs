@@ -1,6 +1,9 @@
 //! Decoder oracle for the s7commplus-lean conformance corpus: `KIND HEX` lines in,
 //! `ok RESULT CONSUMED` or `err` out, as `DecodeMain.lean` answers.
 
+#[path = "decode_oracle/program.rs"]
+mod program_kinds;
+
 use s7commplus::alarm::{self, attr};
 use s7commplus::cursor::Cursor;
 use s7commplus::notification::{self, Notification, NotificationItem};
@@ -1042,7 +1045,7 @@ fn more_kinds(kind: &str, data: &[u8]) -> Option<String> {
         "resolve" => resolve(data),
         "explorexml" => explore_xml(data),
         "identes" => ident_es(data),
-        _ => None,
+        _ => program_kinds::answer(kind, data),
     }
 }
 

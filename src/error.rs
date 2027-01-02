@@ -97,6 +97,15 @@ pub enum Error {
     Integrity(Detail),
     /// An argument is out of range.
     Argument(Detail),
+    /// Another error and what it means, e.g. what a snapshot that failed to load may have
+    /// written.
+    #[non_exhaustive]
+    Explained {
+        /// What failed.
+        error: Box<Error>,
+        /// What that means.
+        explanation: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -115,6 +124,7 @@ impl fmt::Display for Error {
             Error::Authentication(m) => write!(f, "authentication failed: {m}"),
             Error::Tls(m) => write!(f, "TLS: {m}"),
             Error::Argument(m) => write!(f, "invalid argument: {m}"),
+            Error::Explained { error, explanation } => write!(f, "{error} ({explanation})"),
         }
     }
 }
@@ -124,6 +134,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(e) => Some(e),
             Error::Decode(e) => Some(e),
+            Error::Explained { error, .. } => Some(error.as_ref()),
             Error::Protocol(detail)
             | Error::Authentication(detail)
             | Error::Tls(detail)

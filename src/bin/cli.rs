@@ -5,7 +5,7 @@
 //! Options: --tls-ca FILE, --tls-pin SHA256HEX, --tls-insecure (accept any
 //! certificate; one of the three runs the session over TLS), --tls-key-log (TLS secrets to the
 //! file SSLKEYLOGFILE names, for Wireshark), --password P, --username U,
-//! --max-items N, --max-request-bytes N, --timeout SECONDS,
+//! --session-role N (1, TIA Portal's, to load a snapshot), --max-items N, --max-request-bytes N, --timeout SECONDS,
 //! --session-key-fingerprint FF:HHHHHHHHHHHHHHHH (the public key of a V1 SessionKey PLC
 //! that names only its key family), --test-key2 HEX (emulator tests only),
 //! --auto-reconnect.
@@ -35,7 +35,7 @@
 //!                                 text, YYYY-MM-DD, or a time in its own unit)
 //!   explore-xml RID [ATTRIBUTE...] the first XML document of an EXPLORE (preset
 //!                                 dictionaries need the zlib-dicts feature)
-//!   block-props DB|FB|FC|OB NAME|NUMBER
+//!   block-props DB|FB|FC|OB|SFB|SFC NAME|NUMBER
 //!   session-info                device info, OMS versions, secured session, roles
 //!   read-after-reset DB START SIZE   read, wait for a stdin line, read again
 //!   subscribe-callbacks COUNT ACCESS...  notifications through a callback
@@ -57,7 +57,17 @@
 //!   stop | run                    puts the CPU in STOP or RUN and waits for it
 //!   time                          the PLC clock, nanoseconds since 1970 UTC
 //!   set-time NANOSECONDS|now
+//!   tag-details, languages, text-lists \[LCID...\], alarm-texts \[LCID...\],
+//!   alarm-classes, alarm-messages, program-structure, cycle-time, memory-usage, limits,
+//!   snapshot DB, traces, stored-traces   as s7commplus-lean-cli prints them (its docs/CLI.md)
+//!   load-snapshot DB TYPE-INFO STAMP CLASSIC RETAIN VOLATILE, reset-to-start-values DB,
+//!   create-trace NAME REQUEST TRIGGER INTERPRETATION SIZE, enable-trace ID on|off,
+//!   delete-trace ID, delete-stored-trace ID, watch-block COUNT NAME REQUEST TRIGGER
+//!                                 these change the PLC and need --allow-control
 //!   identify                      one `field value` line per I&M field and the module name
+
+#[path = "cli/program.rs"]
+mod program;
 
 use s7commplus::client::{Client, ConnectOptions, DbRange};
 use s7commplus::device::OperatingStateRequest;
@@ -179,6 +189,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--password" => options.password = Some(value()?),
             "--username" => options.username = Some(value()?),
+            "--session-role" => options.session_role = Some(number(&value()?)?),
             "--auto-reconnect" => options.auto_reconnect = true,
             "--session-key-fingerprint" => options.session_key_fingerprint = Some(value()?),
             "--test-key2" => {
@@ -200,6 +211,13 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("usage: s7commplus-cli [OPTIONS] HOST PORT COMMAND [ARGS...]".into());
     };
     options.port = number(port)?;
+    if program::CONTROL.contains(&command.as_str())
+        && !operands.iter().any(|o| o == "--allow-control")
+    {
+        return Err(format!(
+            "{command} changes the PLC; add --allow-control to run it"
+        ));
+    }
     let mut client = Client::connect(host, &options).map_err(|e| e.to_string())?;
     let result = command_on(&mut client, command, operands);
     client.disconnect();
@@ -519,7 +537,13 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 "FB" => BlockType::Fb,
                 "FC" => BlockType::Fc,
                 "OB" => BlockType::Ob,
-                other => return Err(format!("block type {other:?} is not DB, FB, FC or OB")),
+                "SFB" => BlockType::Sfb,
+                "SFC" => BlockType::Sfc,
+                other => {
+                    return Err(format!(
+                        "block type {other:?} is not DB, FB, FC, OB, SFB or SFC"
+                    ));
+                }
             };
             let block = match block.parse::<u16>() {
                 Ok(n) => BlockRef::Number(n),
@@ -573,6 +597,7 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
                 ),
                 ("db_type_name", opt(p.db_type_name.clone())),
                 ("db_type_number", num(p.db_type_number)),
+                ("is_failsafe", p.failsafe.to_string()),
                 ("datablock_type", opt(p.datablock_type.clone())),
                 (
                     "type_info_rid",
@@ -689,6 +714,9 @@ fn command_on(client: &mut Client, command: &str, operands: &[String]) -> Result
             }
         }
         _ => {
+            if let Some(result) = program::run(client, command, operands) {
+                return result;
+            }
             return Err(format!(
                 "unknown command or arguments: {command} {}",
                 operands.join(" ")

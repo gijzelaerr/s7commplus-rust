@@ -11,6 +11,7 @@ PLCs speak. It is pure Rust and needs no native libraries:
   (V2/V3), with password legitimation
 - reads and writes data blocks and the I/Q/M areas, and symbolic tags by name as typed values
 - covers data subscriptions, alarms, CPU state, clock, identification, block properties and TIA comments
+- reads text lists, program folders, cycle time and memory, and data block snapshots, and handles trace jobs
 
 > [!WARNING]
 > This is an unofficial implementation, not a Siemens product. It has been tested against the

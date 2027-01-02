@@ -44,9 +44,17 @@ def certificate(directory: Path) -> tuple[Path, Path, str]:
     )
     pem = serialization.Encoding.PEM
     key_path, cert_path = directory / "key.pem", directory / "cert.pem"
-    key_path.write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path.write_bytes(
+        key.private_bytes(
+            pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
     cert_path.write_bytes(cert.public_bytes(pem))
-    return key_path, cert_path, hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+    return (
+        key_path,
+        cert_path,
+        hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest(),
+    )
 
 
 def main() -> None:
@@ -59,7 +67,9 @@ def main() -> None:
             max_response_pdu=FRAGMENT,
         )
     elif session == "tls":
-        server = S7CommPlusServer(protocol_version=ProtocolVersion.V2, max_response_pdu=FRAGMENT)
+        server = S7CommPlusServer(
+            protocol_version=ProtocolVersion.V2, max_response_pdu=FRAGMENT
+        )
     else:
         server = S7CommPlusServer(max_response_pdu=FRAGMENT)
     server.register_raw_db(1, bytearray(range(16)))

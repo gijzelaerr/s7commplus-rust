@@ -44,15 +44,34 @@ from pathlib import Path
 
 TIMEOUT = 0.5  # the timeout every stress client sets
 SLOWEST_MS = 12_000
-MODES = ("clean", "slow", "stall", "drip", "silent", "drop", "refuse", "duplicate", "corrupt", "garbage", "mixed")
+MODES = (
+    "clean",
+    "slow",
+    "stall",
+    "drip",
+    "silent",
+    "drop",
+    "refuse",
+    "duplicate",
+    "corrupt",
+    "garbage",
+    "mixed",
+)
 DAMAGING = {"duplicate", "corrupt", "garbage", "mixed"}
 MAY_MISMATCH = {"plain": DAMAGING, "sessionkey": {"duplicate", "mixed"}, "tls": set()}
 FAULTLESS = {"clean", "slow"}
 
 
 class Proxy:
-    def __init__(self, target: int, mode: str, rng: random.Random, quiet_after: float) -> None:
-        self.target, self.mode, self.rng, self.quiet_after = target, mode, rng, quiet_after
+    def __init__(
+        self, target: int, mode: str, rng: random.Random, quiet_after: float
+    ) -> None:
+        self.target, self.mode, self.rng, self.quiet_after = (
+            target,
+            mode,
+            rng,
+            quiet_after,
+        )
         self.faults = 0
         self.connections = 0
         self.port = 0
@@ -73,19 +92,27 @@ class Proxy:
         """Close with a TCP reset."""
         sock = writer.get_extra_info("socket")
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_LINGER,
+                struct.pack("hh" if os.name == "nt" else "ii", 1, 0),
+            )
         except OSError:
             pass
         writer.transport.abort()
 
-    async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def accept(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         self.connections += 1
         if self.pick() == "refuse" and self.rng.random() < 0.5:
             self.faults += 1
             self.reset(writer)
             return
         try:
-            up_reader, up_writer = await asyncio.open_connection("127.0.0.1", self.target)
+            up_reader, up_writer = await asyncio.open_connection(
+                "127.0.0.1", self.target
+            )
         except OSError:
             self.reset(writer)
             return
@@ -95,7 +122,10 @@ class Proxy:
                 up_writer.write(data)
                 await up_writer.drain()
 
-        pumps = [asyncio.create_task(requests()), asyncio.create_task(self.replies(up_reader, writer))]
+        pumps = [
+            asyncio.create_task(requests()),
+            asyncio.create_task(self.replies(up_reader, writer)),
+        ]
         try:
             await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -105,7 +135,9 @@ class Proxy:
             for w in (writer, up_writer):
                 w.close()
 
-    async def pieces(self, writer: asyncio.StreamWriter, data: bytes, largest: int, delay: float) -> None:
+    async def pieces(
+        self, writer: asyncio.StreamWriter, data: bytes, largest: int, delay: float
+    ) -> None:
         while data:
             n = self.rng.randint(1, largest)
             writer.write(data[:n])
@@ -122,7 +154,9 @@ class Proxy:
             elif kind == 2:
                 b[i] = rng.choice((0, 1, 0x7F, 0x80, 0xFF))
             elif kind == 3:  # a length that promises more or less than follows
-                b[2:4] = rng.choice((0, 3, 4, 6, 7, len(b) - 1, len(b) + 1, len(b) + 40, 0xFFFF)).to_bytes(2, "big")
+                b[2:4] = rng.choice(
+                    (0, 3, 4, 6, 7, len(b) - 1, len(b) + 1, len(b) + 40, 0xFFFF)
+                ).to_bytes(2, "big")
             elif kind == 4 and len(b) > 8:  # a shorter frame with a matching length
                 del b[rng.randrange(5, len(b)) :]
                 b[2:4] = len(b).to_bytes(2, "big")
@@ -135,13 +169,17 @@ class Proxy:
                 b[i] = rng.randrange(256)
         return bytes(b)
 
-    async def replies(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def replies(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         rng = self.rng
         old: list[bytes] = []
         while True:
             try:
                 head = await reader.readexactly(4)
-                frame = head + await reader.readexactly(max(int.from_bytes(head[2:], "big") - 4, 0))
+                frame = head + await reader.readexactly(
+                    max(int.from_bytes(head[2:], "big") - 4, 0)
+                )
             except (asyncio.IncompleteReadError, OSError):
                 return
             mode = self.pick()
@@ -156,7 +194,9 @@ class Proxy:
                 self.faults += 1
                 if mode == "stall":
                     await asyncio.sleep(TIMEOUT * rng.uniform(0.9, 2))
-                elif mode == "drip" and rng.random() < 0.5:  # empty data units that never end the reply
+                elif (
+                    mode == "drip" and rng.random() < 0.5
+                ):  # empty data units that never end the reply
                     for _ in range(60):
                         writer.write(b"\x03\x00\x00\x07\x02\xf0\x00")
                         await writer.drain()
@@ -178,7 +218,11 @@ class Proxy:
                         await writer.drain()
                     return
                 elif mode == "duplicate":
-                    writer.write(rng.choice(old + [frame]) + frame if rng.random() < 0.7 else frame + frame)
+                    writer.write(
+                        rng.choice(old + [frame]) + frame
+                        if rng.random() < 0.7
+                        else frame + frame
+                    )
                     continue
                 elif mode == "corrupt":
                     frame = self.damage(frame)
@@ -186,7 +230,12 @@ class Proxy:
                     n = rng.choice((1, 3, 20, 200))
                     junk = rng.randbytes(n)
                     if rng.random() < 0.7:
-                        junk = b"\x03\x00" + (n + 7).to_bytes(2, "big") + b"\x02\xf0\x80" + junk
+                        junk = (
+                            b"\x03\x00"
+                            + (n + 7).to_bytes(2, "big")
+                            + b"\x02\xf0\x80"
+                            + junk
+                        )
                     writer.write(junk)
             old = (old + [frame])[-8:]
             writer.write(frame)
@@ -198,7 +247,11 @@ def resources(pid: int) -> tuple[int, int, int] | None:
     try:
         status = Path(f"/proc/{pid}/status").read_text()
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        return int(fields["VmRSS"].split()[0]), int(fields["Threads"]), len(os.listdir(f"/proc/{pid}/fd"))
+        return (
+            int(fields["VmRSS"].split()[0]),
+            int(fields["Threads"]),
+            len(os.listdir(f"/proc/{pid}/fd")),
+        )
     except (OSError, KeyError):
         return None
 
@@ -212,7 +265,12 @@ async def run(mode: str, args: argparse.Namespace) -> bool:
     session, port = (await emulator.stdout.readline()).decode().split()
     target = int(port)
     quiet = min(5.0, args.seconds / 4)
-    proxy = Proxy(target, mode, random.Random(f"{args.seed}/{mode}"), time.monotonic() + args.seconds - quiet)
+    proxy = Proxy(
+        target,
+        mode,
+        random.Random(f"{args.seed}/{mode}"),
+        time.monotonic() + args.seconds - quiet,
+    )
     await proxy.start()
     client = await asyncio.create_subprocess_exec(
         *args.client, "127.0.0.1", str(proxy.port), str(args.seconds), str(args.seed),
@@ -271,21 +329,35 @@ async def run(mode: str, args: argparse.Namespace) -> bool:
         if args.seconds >= 300 and late[0] > early[0] * 1.5 + 20 * 1024:
             problems.append("leaks memory")
     shown = {k: v for k, v in result.items() if k not in ("unexpected",)}
-    print(f"{'FAIL' if problems else 'ok  '} {mode:9} {shown} faults {proxy.faults}{use}", flush=True)
+    print(
+        f"{'FAIL' if problems else 'ok  '} {mode:9} {shown} faults {proxy.faults}{use}",
+        flush=True,
+    )
     for problem in problems:
         print(f"       {problem}")
     if problems and err:
-        print("       " + err.decode(errors="replace")[-args.show :].replace("\n", "\n       "))
+        print(
+            "       "
+            + err.decode(errors="replace")[-args.show :].replace("\n", "\n       ")
+        )
     return not problems
 
 
 async def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--seconds", type=float, default=20, help="length of each mode's run (20)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--seconds", type=float, default=20, help="length of each mode's run (20)"
+    )
     parser.add_argument("--modes", default=",".join(MODES))
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--session", choices=("plain", "sessionkey", "tls"), default="plain")
-    parser.add_argument("--parallel", type=int, default=3, help="modes to run at once (3)")
+    parser.add_argument(
+        "--session", choices=("plain", "sessionkey", "tls"), default="plain"
+    )
+    parser.add_argument(
+        "--parallel", type=int, default=3, help="modes to run at once (3)"
+    )
     parser.add_argument("--show", type=int, default=2000)
     parser.add_argument("client", nargs="+")
     args = parser.parse_args()

@@ -7,6 +7,26 @@
   (gijzelaerr/s7commplus-python#11). `ConnectOptions::session_role` asks for a role; 1 is the old behaviour.
 - `read_identification` works on a CPU with no project loaded. Such a CPU answers the I&M1 to I&M3 reads with empty
   records, which was an error; their fields are now `None` (gijzelaerr/s7commplus-python#352).
+- New, as in s7commplus-python (gijzelaerr/s7commplus-python#357 to #365):
+  - `VarInfo::declared` and `SymbolicTag::declared` say whether a tag is retentive and what an HMI may do with it,
+    `BlockType` has `Sfb` and `Sfc`, `ProgramObject::is_failsafe` and `BlockProperties::failsafe` mark safety
+    blocks, and `program::find_block` finds a block by type and name or number.
+  - `cycle_time`, `memory_usage` and `communication_limits`.
+  - `take_snapshot` reads every value of a data block at once; `load_snapshot` and `reset_to_start_values` write a
+    snapshot or the start values back. They need `ConnectOptions::session_role` 1, and no S7-1200 is known to accept
+    them.
+  - `text_lists`, `languages`, `alarm_texts` and `alarm_classes` read the texts the PLC holds, `Alarm::hmi` the class
+    and priority of an alarm. `read_alarms_with` and `AlarmNotification::alarms_with` fill in the texts of text lists.
+  - `program_structure` reads the folders the blocks are in.
+  - `traces`, `stored_traces`, `create_trace`, `set_trace_enabled`, `delete_trace` and `delete_stored_trace`, and
+    `create_block_watch`, `receive_block_watch_result` and `delete_block_watch`. Installing jobs was never run on a PLC.
+  - `s7commplus-cli` has commands for all of them, and `--session-role`.
+
+  *Upgrade note:* `VarInfo`, `SymbolicTag`, `ProgramObject` and `BlockProperties` have a new field, which code that
+  builds them must set, and a `match` on `BlockType` needs a `_` arm.
+- Alarm texts of system diagnostics alarms, such as `@3W%d@`, are filled in, and `%x` shows a negative integer as the
+  unsigned number of its bytes.
+- An array with the flags 0x20 is read, as an S7-1500 sends its project languages.
 
 ## 0.3.0 (2026-12-25)
 

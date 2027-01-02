@@ -137,6 +137,8 @@ pub struct BlockProperties {
     pub db_type_number: Option<u64>,
     /// The `type` of the IdentES `DatablockType` element as the PLC sent it.
     pub datablock_type: Option<String>,
+    /// Whether this is a failsafe block.
+    pub failsafe: bool,
     /// A data block's type info (attribute 7833).
     pub type_info_rid: Option<u32>,
 }
@@ -167,25 +169,26 @@ impl core::error::Error for PropertiesError {}
 /// An object's attributes, each id with its value.
 type Attributes<'a> = Vec<(u32, &'a Value)>;
 
-/// The class and attributes of the object `relation_id` in the decoded trees, without
+/// The class, class flags and attributes of the object `relation_id` in the decoded trees, without
 /// those of the objects it contains.
 fn object_attributes(
     trees: &[Vec<Item>],
     relation_id: u32,
-) -> Result<(u32, Attributes<'_>), PropertiesError> {
+) -> Result<(u32, u32, Attributes<'_>), PropertiesError> {
     for items in trees {
         let mut depth = 0usize;
-        let mut found: Option<(usize, u32, Attributes<'_>)> = None;
+        let mut found: Option<(usize, (u32, u32), Attributes<'_>)> = None;
         for item in items {
             match item {
                 Item::ObjectStart {
                     relation_id: rid,
                     class_id,
+                    class_flags,
                     ..
                 } => {
                     depth += 1;
                     if found.is_none() && *rid == relation_id {
-                        found = Some((depth, *class_id, Vec::new()));
+                        found = Some((depth, (*class_id, *class_flags), Vec::new()));
                     }
                 }
                 Item::Attribute(id, value) => {
@@ -197,11 +200,11 @@ fn object_attributes(
                     }
                 }
                 Item::ObjectEnd => {
-                    if let Some((level, class_id, attributes)) = found.take() {
+                    if let Some((level, class, attributes)) = found.take() {
                         if level == depth {
-                            return Ok((class_id, attributes));
+                            return Ok((class.0, class.1, attributes));
                         }
-                        found = Some((level, class_id, attributes));
+                        found = Some((level, class, attributes));
                     }
                     depth = depth.saturating_sub(1);
                 }
@@ -320,7 +323,7 @@ fn datablock_kind(
 /// The properties of the block `relation_id` from the decoded trees of an EXPLORE of
 /// it that asked for [`ATTRIBUTES`].
 pub fn parse(trees: &[Vec<Item>], relation_id: u32) -> Result<BlockProperties, PropertiesError> {
-    let (class_id, attributes) = object_attributes(trees, relation_id)?;
+    let (class_id, class_flags, attributes) = object_attributes(trees, relation_id)?;
     // The IdentES BLOB has a version before its stream, so the stream is searched for.
     let ident_text = match scalar(&attributes, BLOCK_IDENT_ES) {
         Some(PValue::Blob { data, .. } | PValue::TypedBlob { data, .. }) => {
@@ -353,7 +356,8 @@ pub fn parse(trees: &[Vec<Item>], relation_id: u32) -> Result<BlockProperties, P
         comment: texts(&attributes, AS_OBJECT_ES_COMMENT),
         title_raw: raw_texts(&attributes, AS_OBJECT_ES_TITLE),
         comment_raw: raw_texts(&attributes, AS_OBJECT_ES_COMMENT),
-        block_type: BlockType::of_class(class_id),
+        block_type: BlockType::of_object(class_id, relation_id),
+        failsafe: class_flags & crate::program::FAILSAFE_CLASS_FLAG != 0,
         type_info_rid,
         ..BlockProperties::default()
     };

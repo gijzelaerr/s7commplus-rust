@@ -927,12 +927,41 @@ pub fn setup_session_payload(
 
 /// GetVarSubstreamed of one address of an object, with four fill bytes.
 pub fn get_var_substreamed_payload(object_id: u32, address: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+    get_var_substreamed_path(object_id, &[address])
+}
+
+fn put_address(out: &mut Vec<u8>, object_id: u32, address: &[u32]) {
     out.extend_from_slice(&object_id.to_be_bytes());
-    out.extend_from_slice(&[0x20, datatype::UDINT, 0x01]);
-    vlq::put_u32(&mut out, address);
+    put_udint_array(out, address);
+}
+
+/// Appends an array of UDINTs with the flags of an address array.
+pub(crate) fn put_udint_array(out: &mut Vec<u8>, values: &[u32]) {
+    out.extend_from_slice(&[0x20, datatype::UDINT]);
+    vlq::put_u32(out, values.len() as u32);
+    for v in values {
+        vlq::put_u32(out, *v);
+    }
+}
+
+/// [`get_var_substreamed_payload`] for an address that goes on below the variable, as TIA
+/// Portal reads the values of a data block.
+pub fn get_var_substreamed_path(object_id: u32, address: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_address(&mut out, object_id, address);
     put_object_qualifier(&mut out, QualifierForm::Vlq, 0);
     out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out
+}
+
+/// SetVarSubstreamed of an encoded value to such an address, with four fill bytes.
+pub fn set_var_substreamed_path(object_id: u32, address: &[u32], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_address(&mut out, object_id, address);
+    put_object_qualifier(&mut out, QualifierForm::Vlq, 0);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(value);
     out.extend_from_slice(&[0, 0, 0, 0]);
     out
 }

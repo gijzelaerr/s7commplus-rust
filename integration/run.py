@@ -33,11 +33,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import comment_documents
+import program_checks
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from s7commplus import Client
+from s7commplus import Client, StoredTrace
 from s7commplus.protocol import AccessLevel, DataType, ProtocolVersion
 from s7commplus.server import S7CommPlusServer
 from s7commplus.v1_session_key.key_derivation import derive_session_key
@@ -84,6 +85,13 @@ class SessionKeyServer(S7CommPlusServer):
             + paom
             + bytes([0x00])
         )
+
+
+class NoTypeTimesServer(S7CommPlusServer):
+    """Does not answer the filtered EXPLORE for a type-info time."""
+
+    def _type_object(self, explore_id: int) -> bytes | None:
+        return None
 
 
 class FamilyOnlyServer(SessionKeyServer):
@@ -213,6 +221,7 @@ def emulator(
     fingerprint: str | None = None,
     family_only: bool = False,
     blob_key_signs: bool = False,
+    type_times: bool = True,
     **options: object,
 ) -> Iterator[S7CommPlusServer]:
     version = ProtocolVersion.V2 if tls else ProtocolVersion.V1
@@ -227,9 +236,28 @@ def emulator(
             **options,  # type: ignore[arg-type]
         )
     else:
-        server = S7CommPlusServer(protocol_version=version, **options)  # type: ignore[arg-type]
+        plain_class = S7CommPlusServer if type_times else NoTypeTimesServer
+        server = plain_class(protocol_version=version, **options)  # type: ignore[arg-type]
     server.register_raw_db(1, bytearray(range(16)))
-    server.register_raw_db(7, bytearray(4))
+    server.register_raw_db(7, bytearray(4)).titles = {
+        1033: "Recipe data",
+        1031: "Rezeptdaten",
+    }
+    server.stored_traces[0x71000002] = StoredTrace(
+        0x71000002,
+        "Motor",
+        None,
+        None,
+        3,
+        1000,
+        b"req",
+        b"trg",
+        b"int",
+        b"res",
+        b"samples",
+    )
+    # The 49th session would else have the id of the PROFINET interface.
+    server._next_session_id = 0x3C0
     if tls:
         server.start(
             host="127.0.0.1", port=0, use_tls=True, tls_cert=tls[0], tls_key=tls[1]
@@ -1039,6 +1067,8 @@ def browse_checks(
                         return "-"
                     if isinstance(value, dict):
                         return ";".join(f"{k}={v}" for k, v in value.items()) or "-"
+                    if isinstance(value, bool):
+                        return str(value).lower()
                     return str(value)
 
                 expected_props = [
@@ -1047,7 +1077,7 @@ def browse_checks(
                         "name", "number", "language", "load_memory", "work_memory", "block_modified_ns",
                         "interface_modified_ns", "data_modified_ns", "last_loaded_ns", "title", "comment",
                         "author", "family", "user_defined_id", "version", "block_type", "db_kind",
-                        "db_type_name", "db_type_number", "datablock_type",
+                        "db_type_name", "db_type_number", "is_failsafe", "datablock_type",
                     )
                 ] + [f"type_info_rid {'-' if p.type_info_rid is None else f'{p.type_info_rid:#010x}'}"]  # fmt: skip
                 expect(
@@ -1190,8 +1220,8 @@ def reconnect_checks(
 ) -> None:
     """A subscription survives reconnect() + resubscribe(), and a new data block is a program change.
 
-    The emulator does not answer the filtered EXPLORE for a type-info time, so each
-    block's first check after the change refreshes once and then stops being checked.
+    Without answers to the filtered EXPLORE for a type-info time, each block's first check
+    after the change refreshes once and then stops being checked.
     """
     with emulator(tls) as server:
         db = server.register_symbolic_db(
@@ -1231,28 +1261,29 @@ def reconnect_checks(
             f"{label}: a subscription restored on a new session: {lines} {stderr.strip()!r}",
         )
 
-    with emulator(tls) as server:
-        server.register_db(3, {"speed": ("Real", 0), "count": ("Int", 4)})
-        process = subprocess.Popen(
-            [str(CLI), *flags, "127.0.0.1", str(server.port), "program-change"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-        )
-        assert process.stdout is not None and process.stdin is not None
-        ready = process.stdout.readline().strip()
-        server.register_db(4, {"level": ("LReal", 0)})
-        try:
-            out, stderr = process.communicate("go\n", timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            out, stderr = process.communicate()
-        expect(
-            ready == "ready 2" and out.strip() == "changed true true true false 3",
-            f"{label}: a new data block is a program change, then no more: {ready!r} {out!r} {stderr.strip()!r}",
-        )
+    for type_times, changes in ((False, "true true true false"), (True, "true false")):
+        with emulator(tls, type_times=type_times) as server:
+            server.register_db(3, {"speed": ("Real", 0), "count": ("Int", 4)})
+            process = subprocess.Popen(
+                [str(CLI), *flags, "127.0.0.1", str(server.port), "program-change"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            assert process.stdout is not None and process.stdin is not None
+            ready = process.stdout.readline().strip()
+            server.register_db(4, {"level": ("LReal", 0)})
+            try:
+                out, stderr = process.communicate("go\n", timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                out, stderr = process.communicate()
+            expect(
+                ready == "ready 2" and out.strip() == f"changed {changes} 3",
+                f"{label}: a new data block is a program change, then no more: {ready!r} {out!r} {stderr.strip()!r}",
+            )
 
 
 def device_checks(
@@ -1315,6 +1346,21 @@ def device_checks(
         )
 
 
+def program_command_checks(label: str, **options: object) -> None:
+    """The program, CPU and job commands. The SessionKey checks compare with what the plain
+    session's Python client read; they use an S7-1200 key, for which the emulator lays out
+    the reply to a DeleteObject as PLCs do."""
+    sessionkey = "fingerprint" in options
+    key = ("--test-key2", KEY2.hex()) if sessionkey else ()
+    with emulator(**options) as server:  # type: ignore[arg-type]
+        program_checks.program_checks(
+            lambda port, *args, flags=(): cli(port, *args, flags=(*key, *flags)),
+            lambda condition, message: expect(condition, f"{label}: {message}"),
+            server.port,
+            sessionkey,
+        )
+
+
 def main() -> None:
     # The tag checks print non-Latin text; a Windows pipe defaults to the ANSI code page.
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # type: ignore[union-attr]
@@ -1342,6 +1388,8 @@ def main() -> None:
     callback_checks("plain V1", None, ())
     tag_checks("plain V1", None, (), None)
     reconnect_checks("plain V1", None, ())
+    program_command_checks("plain V1")
+    program_command_checks("SessionKey", fingerprint="01:BD426B091F08731A")
     with tempfile.TemporaryDirectory() as directory:
         tls_checks(directory)
         cert_path, key_path, pin = certificate(directory)

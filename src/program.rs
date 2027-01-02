@@ -34,27 +34,58 @@ pub mod class {
     pub const CYCLIC_OB: u32 = 2640;
     /// Program-cycle OB, seen on a PLC.
     pub const PROGRAM_CYCLE_OB: u32 = 2647;
+    /// The OB of a technology object's position control, MC_Servo (a CPU 1512SP F-1 PN FW V4.1.6).
+    pub const MC_SERVO_OB: u32 = 4637;
+    /// MC_Interpolator, as `MC_SERVO_OB`.
+    pub const MC_INTERPOLATOR_OB: u32 = 4639;
 }
 
 /// The kinds of block that can be looked up by name or number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BlockType {
     Db,
     Fb,
     Fc,
     Ob,
+    /// A system function block.
+    Sfb,
+    /// A system function.
+    Sfc,
+}
+
+/// A block, by name or number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRef<'a> {
+    Name(&'a str),
+    /// 1 to 65535.
+    Number(u16),
 }
 
 impl BlockType {
-    /// The block type of an object class, if it is a block.
+    /// The block type of an object class, if it is a block; a system block counts as an FB
+    /// or FC (see [`BlockType::of_object`]).
     pub fn of_class(class_id: u32) -> Option<BlockType> {
         Some(match class_id {
             class::DB | class::TECHNOLOGY_OBJECT => BlockType::Db,
             class::FB => BlockType::Fb,
             class::FC => BlockType::Fc,
-            class::CYCLIC_OB | class::PROGRAM_CYCLE_OB => BlockType::Ob,
+            class::CYCLIC_OB
+            | class::PROGRAM_CYCLE_OB
+            | class::MC_SERVO_OB
+            | class::MC_INTERPOLATOR_OB => BlockType::Ob,
             _ => return None,
         })
+    }
+
+    /// The block type of an object, if it is a block. A system function block or function
+    /// has the class of an FB or FC and a relation id in an area of its own.
+    pub fn of_object(class_id: u32, relation_id: u32) -> Option<BlockType> {
+        match (BlockType::of_class(class_id)?, relation_id >> 16) {
+            (BlockType::Fb, 0x8a20) => Some(BlockType::Sfb),
+            (BlockType::Fc, 0x8a21) => Some(BlockType::Sfc),
+            (other, _) => Some(other),
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -63,6 +94,8 @@ impl BlockType {
             BlockType::Fb => "FB",
             BlockType::Fc => "FC",
             BlockType::Ob => "OB",
+            BlockType::Sfb => "SFB",
+            BlockType::Sfc => "SFC",
         }
     }
 }
@@ -115,11 +148,12 @@ pub fn block_language_name(code: u16) -> String {
 }
 
 /// An object of the program tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProgramObject {
     /// RelationId, e.g. `0x8A0E0001` for DB 1.
     pub rid: u32,
     pub class_id: u32,
+    pub class_flags: u32,
     /// ObjectVariableTypeName, empty when the object carries none.
     pub name: String,
     /// Block language, when the reply carries `Block.BlockLanguage`.
@@ -150,8 +184,73 @@ impl ProgramObject {
 
     /// The block type, for a block.
     pub fn block_type(&self) -> Option<BlockType> {
-        BlockType::of_class(self.class_id)
+        BlockType::of_object(self.class_id, self.rid)
     }
+
+    /// Whether this is a failsafe block.
+    pub fn is_failsafe(&self) -> bool {
+        self.class_flags & FAILSAFE_CLASS_FLAG != 0
+    }
+}
+
+/// The class flag of a failsafe block (the blocks of a CPU 1512SP F-1 PN FW V4.1.6).
+pub const FAILSAFE_CLASS_FLAG: u32 = 0x4000_0000;
+
+/// The relation id of a block among the objects of a program ([`program_objects`]). A system
+/// block is also found as an FB or FC when no other block has the name or number. A data block
+/// given by number is not looked up. `None` when there is no such block, or for number 0.
+pub fn find_block(
+    objects: &[ProgramObject],
+    block: BlockRef<'_>,
+    block_type: BlockType,
+) -> Option<u32> {
+    if block == BlockRef::Number(0) {
+        return None;
+    }
+    let second = match block_type {
+        BlockType::Db => {
+            return match block {
+                BlockRef::Number(n) => Some(ids::DB_ACCESS_AREA_BASE | u32::from(n)),
+                BlockRef::Name(name) => objects
+                    .iter()
+                    .find(|o| o.is_datablock() && o.name == name)
+                    .map(|o| o.rid),
+            };
+        }
+        BlockType::Fb => Some(BlockType::Sfb),
+        BlockType::Fc => Some(BlockType::Sfc),
+        _ => None,
+    };
+    let find = |wanted| {
+        objects.iter().find(|o| {
+            o.block_type() == Some(wanted)
+                && match block {
+                    BlockRef::Name(name) => o.name == name,
+                    BlockRef::Number(n) => o.block_number == Some(u32::from(n)),
+                }
+        })
+    };
+    find(block_type)
+        .or_else(|| second.and_then(find))
+        .map(|o| o.rid)
+}
+
+/// UTF-16BE text with U+FFFD for what is malformed.
+pub(crate) fn utf16_lossy(raw: &[u8]) -> String {
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
+        .collect();
+    let mut text = String::from_utf16_lossy(&units);
+    // Python's decoder replaces a byte left over, together with a high surrogate
+    // right before it, by one U+FFFD.
+    let high_last = units.last().is_some_and(|u| (0xd800..0xdc00).contains(u));
+    if raw.len() % 2 == 1 && !high_last {
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
 }
 
 /// A block name: a WString whose ASCII may come one byte per character (S7-1500), so
@@ -159,20 +258,7 @@ impl ProgramObject {
 /// valid UTF-8 (s7commplus `decode_object_name`, issue #325).
 pub fn object_name(raw: &[u8]) -> String {
     let text: String = if raw.contains(&0) {
-        let units: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_be_bytes(*c))
-            .collect();
-        let mut text = String::from_utf16_lossy(&units);
-        // Python's decoder replaces a byte left over, together with a high surrogate
-        // right before it, by one U+FFFD.
-        let high_last = units.last().is_some_and(|u| (0xd800..0xdc00).contains(u));
-        if raw.len() % 2 == 1 && !high_last {
-            text.push(char::REPLACEMENT_CHARACTER);
-        }
-        text
+        utf16_lossy(raw)
     } else {
         match core::str::from_utf8(raw) {
             Ok(text) => String::from(text),
@@ -192,10 +278,12 @@ pub fn program_objects(trees: &[Vec<Item>]) -> Vec<ProgramObject> {
             Item::ObjectStart {
                 relation_id,
                 class_id,
+                class_flags,
                 ..
             } => stack.push(ProgramObject {
                 rid: *relation_id,
                 class_id: *class_id,
+                class_flags: *class_flags,
                 name: String::new(),
                 language: None,
                 language_code: None,
@@ -276,6 +364,7 @@ mod tests {
         let axis = ProgramObject {
             rid: 0x8a0e_014d,
             class_id: class::TECHNOLOGY_OBJECT,
+            class_flags: 0,
             name: "SpeedAxis_1".into(),
             language: None,
             language_code: Some(201),

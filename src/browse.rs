@@ -310,6 +310,36 @@ pub const PROCESS_AREAS: [(&str, u32, u32); 5] = [
     ("S7Counters", 83, 0x9006_0000),
 ];
 
+/// The flags of a tag's declaration: what TIA Portal's block editor shows for it. A tag inside
+/// a struct, UDT, array or FB instance has those of the block's own member, whatever the flags
+/// in the reusable type say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredFlags {
+    /// [`VartypeElement::attribute_flags`].
+    pub attributes: u16,
+    /// [`VartypeElement::bit_offset_flags`].
+    pub bit_offset: u8,
+}
+
+impl DeclaredFlags {
+    /// "Retain": the value is kept when the CPU loses power.
+    pub fn retain(self) -> bool {
+        self.bit_offset & 0x80 != 0
+    }
+    /// "Accessible from HMI/OPC UA/Web API".
+    pub fn accessible(self) -> bool {
+        self.attributes & 0x200 != 0
+    }
+    /// "Writable from HMI/OPC UA/Web API". The PLC does not refuse a write without it.
+    pub fn writable(self) -> bool {
+        self.attributes & 0x600 == 0x200
+    }
+    /// "Visible in HMI engineering".
+    pub fn visible(self) -> bool {
+        self.attributes & 0xa00 == 0xa00
+    }
+}
+
 /// A readable tag (s7commplus `typeinfo.VarInfo` and the `browse()` dict).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VarInfo {
@@ -325,6 +355,8 @@ pub struct VarInfo {
     /// (lower bound, count) per array dimension on the path.
     pub array_dimensions: Vec<(i32, u32)>,
     pub string_length: u32,
+    /// Whether the tag is retentive, and what an HMI may do with it.
+    pub declared: DeclaredFlags,
 }
 
 impl VarInfo {
@@ -542,8 +574,15 @@ fn walk(
     mut opt: u32,
     mut nonopt: u32,
     dims: &[(i32, u32)],
+    declared: Option<DeclaredFlags>,
     out: &mut Vec<VarInfo>,
 ) {
+    let declared = declared.or_else(|| {
+        node.vte.as_ref().map(|(vte, _)| DeclaredFlags {
+            attributes: vte.attribute_flags(),
+            bit_offset: vte.bit_offset_flags(),
+        })
+    });
     let (names, access) = match node.kind {
         Kind::Root => (
             alloc::format!("{names}{}", node.name),
@@ -588,7 +627,7 @@ fn walk(
                 co = co.wrapping_add(child.offset_opt);
                 cn = cn.wrapping_add(child.offset_nonopt);
             }
-            walk(child, &names, &access, co, cn, &dims, out);
+            walk(child, &names, &access, co, cn, &dims, declared, out);
         }
         return;
     }
@@ -600,6 +639,7 @@ fn walk(
         access_sequence: access,
         softdatatype: node.softdatatype,
         array_dimensions: dims,
+        declared: declared.unwrap_or_default(),
         ..VarInfo::default()
     };
     if let Some((vte, oi)) = &node.vte {
@@ -651,7 +691,7 @@ pub fn build(roots: &[Root], objects: &[TypeObject]) -> Vec<VarInfo> {
             builder.add_subnodes(&mut node, object, 0);
         }
         if !node.children.is_empty() {
-            walk(&node, "", "", 0, 0, &[], &mut out);
+            walk(&node, "", "", 0, 0, &[], None, &mut out);
         }
     }
     out

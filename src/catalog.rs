@@ -138,6 +138,8 @@ pub struct SymbolicTag {
     pub opt_bitoffset: u8,
     pub nonopt_address: u32,
     pub nonopt_bitoffset: u8,
+    /// Whether the tag is retentive, and what an HMI may do with it.
+    pub declared: crate::browse::DeclaredFlags,
 }
 
 impl SymbolicTag {
@@ -159,6 +161,7 @@ impl SymbolicTag {
             opt_bitoffset: item.opt_bitoffset,
             nonopt_address: item.nonopt_address,
             nonopt_bitoffset: item.nonopt_bitoffset,
+            declared: item.declared,
         })
     }
 

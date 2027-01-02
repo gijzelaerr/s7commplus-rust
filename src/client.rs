@@ -5,6 +5,8 @@
 //! (`connection.py`, `_session_core.py`, `_handshake.py`, `client.py`) and
 //! s7commplus-lean (`Session.lean`, `Client.lean`, `TlsLegitimation.lean`).
 
+mod program_ops;
+
 use crate::block_properties::{self, BlockProperties};
 use crate::browse::{self, VarInfo};
 use crate::catalog::{SymbolCatalog, SymbolicTag};
@@ -251,12 +253,7 @@ pub struct DataBlock {
     pub number: u32,
 }
 
-/// A block by name or number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockRef<'a> {
-    Name(&'a str),
-    Number(u16),
-}
+pub use crate::program::BlockRef;
 
 /// One item of a multi-item data-block read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +312,10 @@ pub struct Client {
     retired_alarm_subscriptions: BTreeSet<u32>,
     /// Alarm notifications met while waiting for a data notification.
     alarm_frames: VecDeque<Vec<u8>>,
+    /// The job and the subscription reference of each block watch.
+    block_watches: BTreeMap<u32, (u32, u32)>,
+    /// Reports of block watches met while waiting for another notification.
+    watch_frames: VecDeque<Vec<u8>>,
     change_counter: u8,
     relation_id: u32,
     /// The browsed tags `read_tag` and the other name-based operations resolve in.
@@ -424,6 +425,8 @@ fn flags_34(function: u16) -> bool {
     )
 }
 
+/// Most notifications kept for a later receive of their kind.
+const MAX_KEPT_FRAMES: usize = 256;
 const MAX_STALE_REPLIES: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -611,6 +614,8 @@ impl Client {
             alarm_subscriptions: BTreeSet::new(),
             retired_alarm_subscriptions: BTreeSet::new(),
             alarm_frames: VecDeque::new(),
+            block_watches: BTreeMap::new(),
+            watch_frames: VecDeque::new(),
             tag_catalog: None,
             block_signature: None,
             type_info_times: BTreeMap::new(),
@@ -1901,30 +1906,16 @@ impl Client {
         block: BlockRef<'_>,
         block_type: BlockType,
     ) -> Result<BlockProperties> {
-        let rid = match (block, block_type) {
-            (BlockRef::Number(0), _) => {
-                return Err(Error::Argument("a block number is 1 to 65535".into()));
-            }
-            (BlockRef::Number(n), BlockType::Db) => ids::DB_ACCESS_AREA_BASE | u32::from(n),
-            (block, _) => {
-                // FBs sit in more than one RID area, so their RID is looked up.
-                let objects = self.program_objects()?;
-                objects
-                    .iter()
-                    .find(|o| {
-                        o.block_type() == Some(block_type)
-                            && (block_type != BlockType::Db || o.is_datablock())
-                            && match block {
-                                BlockRef::Name(name) => o.name == name,
-                                BlockRef::Number(n) => o.block_number == Some(u32::from(n)),
-                            }
-                    })
-                    .map(|o| o.rid)
-                    .ok_or_else(|| {
-                        Error::Argument(format!("no {} {block:?}", block_type.name()).into())
-                    })?
-            }
+        if block == BlockRef::Number(0) {
+            return Err(Error::Argument("a block number is 1 to 65535".into()));
+        }
+        // FBs sit in more than one RID area, so their RID is looked up.
+        let objects = match (block, block_type) {
+            (BlockRef::Number(_), BlockType::Db) => Vec::new(),
+            _ => self.program_objects()?,
         };
+        let rid = program::find_block(&objects, block, block_type)
+            .ok_or_else(|| Error::Argument(format!("no {} {block:?}", block_type.name()).into()))?;
         let trees = self.explore(rid, &block_properties::ATTRIBUTES)?;
         block_properties::parse(&trees, rid).map_err(|e| Error::Protocol(Detail::caused_by(e)))
     }
@@ -2148,6 +2139,8 @@ impl Client {
         self.alarm_subscriptions.clear();
         self.retired_alarm_subscriptions.clear();
         self.alarm_frames.clear();
+        self.block_watches.clear();
+        self.watch_frames.clear();
         self.notifications.clear();
         if self.connected {
             self.disconnect();
@@ -2178,9 +2171,11 @@ impl Client {
     /// Turns auto-reconnect on or off. It retries the reads only (`db_read`,
     /// `db_read_multi`, `read_multi`, `area_read`, `read_symbolic`, `read_tag(s)`,
     /// `read_value(s)`, `get_cpu_state`, `get_plc_time`, `read_identification`,
-    /// `browse`), once, after a lost connection ([`Error::Io`] or [`Error::NotConnected`]
+    /// `browse`, `languages`, `text_lists`, `alarm_texts`, `alarm_classes`,
+    /// `program_structure`, `cycle_time`, `memory_usage`, `communication_limits`,
+    /// `take_snapshot`, `traces`, `stored_traces`), once, after a lost connection ([`Error::Io`] or [`Error::NotConnected`]
     /// after a timeout closed the session). A write is never retried: it may have been
-    /// applied. It stands down while data or alarm subscriptions depend on the session,
+    /// applied. It stands down while data or alarm subscriptions or block watches depend on the session,
     /// does not reconnect within a second of its last attempt, and not after
     /// [`Client::disconnect`].
     pub fn set_auto_reconnect(&mut self, enabled: bool) {
@@ -2207,11 +2202,12 @@ impl Client {
         result
     }
 
-    /// Whether data or alarm subscriptions depend on the session, or wait to be restored.
+    /// Whether data or alarm subscriptions or block watches depend on the session, or wait to be restored.
     fn has_subscriptions(&self) -> bool {
         !self.subscriptions.ids().is_empty()
             || !self.lost_subscriptions.is_empty()
             || !self.alarm_subscriptions.is_empty()
+            || !self.block_watches.is_empty()
     }
 
     /// Reconnects for the retry of an auto-reconnecting read, or gives back why not.
@@ -2905,11 +2901,11 @@ impl Client {
             let Some(id) = subscription::notification_subscription_id(&message) else {
                 continue;
             };
+            if self.keep_watch_frame(id, &message) {
+                continue;
+            }
             if self.alarm_subscriptions.contains(&id) {
-                if self.alarm_frames.len() == 256 {
-                    self.alarm_frames.pop_front();
-                }
-                self.alarm_frames.push_back(message);
+                self.keep_alarm_frame(message);
                 continue;
             }
             if self.retired_alarm_subscriptions.contains(&id) && !self.subscriptions.contains(id) {
@@ -2920,6 +2916,13 @@ impl Client {
                 return Ok(n);
             }
         }
+    }
+
+    fn keep_alarm_frame(&mut self, message: Vec<u8>) {
+        if self.alarm_frames.len() == MAX_KEPT_FRAMES {
+            self.alarm_frames.pop_front();
+        }
+        self.alarm_frames.push_back(message);
     }
 
     /// Calls `callback` with every notification routed to the data subscription
@@ -3067,6 +3070,9 @@ impl Client {
             };
             let id = subscription::notification_subscription_id(&message);
             if let Some(id) = id {
+                if self.keep_watch_frame(id, &message) {
+                    continue;
+                }
                 if self.subscriptions.contains(id) {
                     self.route(&message)?;
                     continue;
@@ -3081,8 +3087,7 @@ impl Client {
 
     /// Reads the PLC's active alarms; `languages` keeps only those texts.
     pub fn read_alarms(&mut self, languages: Option<&[u32]>) -> Result<Vec<crate::alarm::Alarm>> {
-        let reply = self.request(function::EXPLORE, &crate::alarm::alarm_explore_payload(), 5)?;
-        Ok(crate::alarm::alarms_from_explore(&reply, languages)?)
+        self.read_alarms_with(languages, None)
     }
 }
 

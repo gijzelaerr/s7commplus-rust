@@ -72,10 +72,16 @@
 //!
 //! - **Program:** [`Client::list_datablocks`], [`Client::program_objects`],
 //!   [`Client::block_properties`], and [`Client::get_comments`] (the comments typed
-//!   in TIA Portal).
+//!   in TIA Portal). [`Client::program_structure`] has the folders of the blocks,
+//!   [`Client::text_lists`] and [`Client::alarm_texts`] the texts.
 //! - **CPU:** [`Client::get_cpu_state`] and its STOP and RUN requests,
 //!   [`Client::get_plc_time`] and its setter, [`Client::read_identification`]
-//!   (I&M data), and [`Client::device_info`].
+//!   (I&M data), [`Client::device_info`], [`Client::cycle_time`],
+//!   [`Client::memory_usage`] and [`Client::communication_limits`].
+//! - **Data block snapshots:** [`Client::take_snapshot`], [`Client::load_snapshot`] and
+//!   [`Client::reset_to_start_values`].
+//! - **Experimental:** trace jobs ([`Client::traces`], [`Client::create_trace`]) and the
+//!   values inside a running block ([`Client::create_block_watch`]).
 //! - **Connection:** [`Client::reconnect`], [`Client::resubscribe`] and
 //!   [`ConnectOptions::auto_reconnect`] recover a lost connection. Reads are retried
 //!   once; writes never are.
@@ -106,6 +112,7 @@
 extern crate alloc;
 
 pub mod alarm;
+mod alarm_text;
 pub mod blob;
 pub mod block_properties;
 pub mod browse;
@@ -113,6 +120,7 @@ pub mod catalog;
 #[cfg(feature = "std")]
 pub mod client;
 pub mod comments;
+pub mod cpu_usage;
 #[cfg(feature = "std")]
 pub mod crypto;
 pub mod cursor;
@@ -120,6 +128,7 @@ pub mod device;
 pub mod devices;
 #[cfg(feature = "std")]
 pub mod error;
+mod explored;
 pub mod inflate;
 #[cfg(feature = "std")]
 pub mod keyed;
@@ -127,15 +136,20 @@ pub mod legitimation;
 pub mod message;
 pub mod notification;
 pub mod program;
+pub mod program_structure;
 pub mod pvalue;
 pub mod session;
 #[cfg(feature = "std")]
 pub mod session_key;
+pub mod snapshot;
 pub mod subscription;
+pub mod text_library;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "std")]
 pub mod transport;
+
+pub mod trace;
 pub mod tree;
 pub mod typeinfo;
 pub mod values;

@@ -1,6 +1,6 @@
 //! Attribute values and the object tree, following s7commplus-lean `Tree.lean`.
 //!
-//! A value is a scalar PValue, a fixed-size array (flags `0x10` or `0x90`), an array of
+//! A value is a scalar PValue, a fixed-size array (flags `0x10`, `0x20` or `0x90`), an array of
 //! BLOBs, or a sparse array (flags `0x40`) of BLOBs or WSTRINGs. A struct is flags `0x00`,
 //! datatype `0x17`, a big-endian struct id, members and a `0x00` terminator.
 //!
@@ -144,7 +144,8 @@ fn decode_sparse(cursor: &mut Cursor) -> Result<Value, DecodeError> {
 /// Decodes a scalar, a fixed-size array, an array of BLOBs or a sparse array.
 pub fn decode_value(cursor: &mut Cursor) -> Result<Value, DecodeError> {
     let flags = cursor.peek().ok_or(DecodeError::Truncated)?;
-    if flags == 0x10 || flags == 0x90 {
+    // 0x20 is an address array: an S7-1500 sends its project languages so
+    if matches!(flags, 0x10 | 0x20 | 0x90) {
         let (_, dt) = cursor.peek2().ok_or(DecodeError::Truncated)?;
         if dt == datatype::BLOB {
             decode_blob_array(cursor)
